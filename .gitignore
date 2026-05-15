@@ -1,0 +1,39 @@
+# Python virtual environments
+.venv/
+.venv312/
+venv/
+env/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# HorizonNet checkpoint (312MB — download separately, see HANDOFF.md)
+backend/ckpt/*.pth
+
+# HuggingFace model cache
+.cache/
+
+# Node modules
+frontend/node_modules/
+
+# Build output
+frontend/dist/
+frontend/.vite/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/settings.json
+.idea/
+
+# Logs
+*.log
+uvicorn.log
+
+# Environment files
+.env
+.env.local

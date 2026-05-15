@@ -1,0 +1,592 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Canvas } from '@react-three/fiber';
+import { OrbitControls } from '@react-three/drei';
+import * as THREE from 'three';
+import type { TileSettings } from '../types';
+
+export type SurfaceName = string;
+
+export interface PanoSurface {
+  name: SurfaceName;
+  label: string;
+  maskUrl: string;
+  maskData: ImageData | null;
+  materialId: string | null;
+  roughness?: number;   // PBR roughness of applied tile (0=glossy, 1=matte)
+}
+
+export interface RoomLayout {
+  floorPolygon: [number, number][];
+  roomHeightM: number;
+  cameraHeightM: number;
+}
+
+export const SURFACE_LABELS: Record<string, string> = {
+  floor: 'Floor',
+  ceiling: 'Ceiling',
+  wall_north: 'Back Wall',
+  wall_south: 'Front Wall',
+  wall_east: 'Right Wall',
+  wall_west: 'Left Wall',
+};
+
+const COMP_W = 2048;
+const COMP_H = 1024;
+
+const LEGACY_ROOM_W = 4.5;
+const LEGACY_ROOM_H = 2.8;
+const LEGACY_ROOM_D = 5.0;
+
+interface UVPoint {
+  px: number;
+  py: number;
+  su: number;
+  sv: number;
+}
+
+// --- Extended tile pattern with metadata needed for advanced shading ---
+interface TilePatternResult {
+  data: Uint8ClampedArray;
+  width: number;
+  height: number;
+  tileWidthMeters: number;
+  tileHeightMeters: number;
+  /** Grout color as [R, G, B] for grout-pixel detection */
+  groutRGB: [number, number, number];
+  /** Actual drawn tile width in pattern pixels (cell - grout border) */
+  drawW: number;
+  /** Actual drawn tile height in pattern pixels */
+  drawH: number;
+  /** Full cell width in pattern pixels (tile + one grout strip) */
+  cellW: number;
+  /** Full cell height in pattern pixels */
+  cellH: number;
+  /** PBR roughness 0=mirror 1=fully diffuse — drives specular + shade range */
+  roughness: number;
+}
+
+function dirFromEquirect(px: number, py: number): [number, number, number] {
+  const theta = (px / COMP_W) * 2 * Math.PI;
+  const phi = (py / COMP_H) * Math.PI;
+  return [
+    Math.sin(phi) * Math.sin(theta),
+    Math.cos(phi),
+    Math.sin(phi) * Math.cos(theta),
+  ];
+}
+
+// --- UV mapping (unchanged geometry) ---
+
+function buildUVMapLegacy(maskData: Uint8ClampedArray, name: SurfaceName): UVPoint[] {
+  const halfWidth = LEGACY_ROOM_W / 2;
+  const halfHeight = LEGACY_ROOM_H / 2;
+  const halfDepth = LEGACY_ROOM_D / 2;
+  const points: UVPoint[] = [];
+
+  for (let py = 0; py < COMP_H; py++) {
+    for (let px = 0; px < COMP_W; px++) {
+      if (maskData[(py * COMP_W + px) * 4] < 128) continue;
+      const [dx, dy, dz] = dirFromEquirect(px + 0.5, py + 0.5);
+      let su = 0, sv = 0;
+      switch (name) {
+        case 'floor': { if (dy >= -1e-9) continue; const t = -halfHeight / dy; su = dx * t + halfWidth; sv = dz * t + halfDepth; break; }
+        case 'ceiling': { if (dy <= 1e-9) continue; const t = halfHeight / dy; su = dx * t + halfWidth; sv = dz * t + halfDepth; break; }
+        case 'wall_north': { if (dz >= -1e-9) continue; const t = -halfDepth / dz; su = dx * t + halfWidth; sv = dy * t + halfHeight; break; }
+        case 'wall_south': { if (dz <= 1e-9) continue; const t = halfDepth / dz; su = dx * t + halfWidth; sv = dy * t + halfHeight; break; }
+        case 'wall_east': { if (dx <= 1e-9) continue; const t = halfWidth / dx; su = dz * t + halfDepth; sv = dy * t + halfHeight; break; }
+        case 'wall_west': { if (dx >= -1e-9) continue; const t = -halfWidth / dx; su = dz * t + halfDepth; sv = dy * t + halfHeight; break; }
+        default: continue;
+      }
+      points.push({ px, py, su, sv });
+    }
+  }
+  return points;
+}
+
+function buildUVMapPolygon(
+  maskData: Uint8ClampedArray,
+  name: SurfaceName,
+  layout: RoomLayout,
+): UVPoint[] {
+  const points: UVPoint[] = [];
+  const { floorPolygon, roomHeightM, cameraHeightM } = layout;
+  const floorY = -cameraHeightM;
+  const ceilY = roomHeightM - cameraHeightM;
+
+  let minX = Infinity, minZ = Infinity;
+  for (const [x, z] of floorPolygon) {
+    if (x < minX) minX = x;
+    if (z < minZ) minZ = z;
+  }
+
+  let edge: { p1: [number, number]; p2: [number, number]; length: number } | null = null;
+  if (name.startsWith('wall_')) {
+    const i = Number.parseInt(name.slice('wall_'.length), 10);
+    if (!Number.isFinite(i) || i < 0 || i >= floorPolygon.length) return points;
+    const p1 = floorPolygon[i];
+    const p2 = floorPolygon[(i + 1) % floorPolygon.length];
+    edge = { p1, p2, length: Math.hypot(p2[0] - p1[0], p2[1] - p1[1]) };
+  }
+
+  for (let py = 0; py < COMP_H; py++) {
+    for (let px = 0; px < COMP_W; px++) {
+      if (maskData[(py * COMP_W + px) * 4] < 128) continue;
+      const [dx, dy, dz] = dirFromEquirect(px + 0.5, py + 0.5);
+      let su = 0, sv = 0;
+
+      if (name === 'floor') {
+        if (dy >= -1e-9) continue;
+        const t = floorY / dy;
+        if (t <= 0) continue;
+        su = t * dx - minX; sv = t * dz - minZ;
+      } else if (name === 'ceiling') {
+        if (dy <= 1e-9) continue;
+        const t = ceilY / dy;
+        if (t <= 0) continue;
+        su = t * dx - minX; sv = t * dz - minZ;
+      } else if (edge) {
+        const { p1, p2, length } = edge;
+        const ex = p2[0] - p1[0], ez = p2[1] - p1[1];
+        const det = ex * dz - ez * dx;
+        if (Math.abs(det) < 1e-9) continue;
+        const t = (ex * p1[1] - ez * p1[0]) / det;
+        const s = (dx * p1[1] - dz * p1[0]) / det;
+        if (t <= 0 || s < -1e-6 || s > 1 + 1e-6) continue;
+        const hitY = t * dy;
+        if (hitY < floorY - 1e-3 || hitY > ceilY + 1e-3) continue;
+        su = s * length; sv = hitY - floorY;
+      } else {
+        continue;
+      }
+
+      points.push({ px, py, su, sv });
+    }
+  }
+  return points;
+}
+
+function buildUVMap(maskData: Uint8ClampedArray, name: SurfaceName, layout: RoomLayout | null): UVPoint[] {
+  if (layout) return buildUVMapPolygon(maskData, name, layout);
+  return buildUVMapLegacy(maskData, name);
+}
+
+// --- Parse #RRGGBB / #RGB CSS hex to [R, G, B] ---
+function parseHexColor(hex: string): [number, number, number] {
+  const h = hex.replace('#', '');
+  if (h.length === 6) return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+  if (h.length === 3) return [parseInt(h[0] + h[0], 16), parseInt(h[1] + h[1], 16), parseInt(h[2] + h[2], 16)];
+  return [136, 136, 136];
+}
+
+// --- Tile pattern builder (now returns extended metadata) ---
+function buildTilePattern(tileImage: HTMLImageElement, settings: TileSettings, roughness = 0.5): TilePatternResult {
+  const tilePixels = 256;
+  const aspect = settings.heightMm / settings.widthMm;
+  const cellW = tilePixels;
+  const cellH = Math.round(tilePixels * aspect);
+  const groutPx = Math.max(1, Math.round((settings.groutWidthMm / settings.widthMm) * tilePixels));
+  const drawW = cellW - groutPx;
+  const drawH = cellH - groutPx;
+
+  const isBrick = settings.layout === 'brick';
+  const patternW = isBrick ? cellW * 2 : cellW;
+  const patternH = isBrick ? cellH * 2 : cellH;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = patternW;
+  canvas.height = patternH;
+  const ctx = canvas.getContext('2d')!;
+
+  ctx.fillStyle = settings.groutColor;
+  ctx.fillRect(0, 0, patternW, patternH);
+
+  if (isBrick) {
+    ctx.drawImage(tileImage, 0, 0, drawW, drawH);
+    ctx.drawImage(tileImage, cellW, 0, drawW, drawH);
+    const offset = Math.round(cellW / 2);
+    ctx.drawImage(tileImage, offset, cellH, drawW, drawH);
+    ctx.drawImage(tileImage, offset - patternW, cellH, drawW, drawH);
+    ctx.drawImage(tileImage, offset + patternW, cellH, drawW, drawH);
+  } else {
+    ctx.drawImage(tileImage, 0, 0, drawW, drawH);
+  }
+
+  return {
+    data: ctx.getImageData(0, 0, patternW, patternH).data,
+    width: patternW,
+    height: patternH,
+    tileWidthMeters: settings.widthMm / 1000,
+    tileHeightMeters: settings.heightMm / 1000,
+    groutRGB: parseHexColor(settings.groutColor),
+    drawW,
+    drawH,
+    cellW,
+    cellH,
+    roughness,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// paintSurface — PBR-aware rendering engine
+// ---------------------------------------------------------------------------
+/**
+ * Physically-Based Rendering for the panorama tile compositor.
+ *
+ * Roughness drives every shading decision:
+ *
+ *  GLOSSY (roughness < 0.25) — marble, polished porcelain, onyx
+ *    • Wide dynamic range [0.08, 4.0] — deep shadows AND dazzling reflections
+ *    • Strong specular (threshold 1.4× mean, up to 90 % blend)
+ *    • Light-color cast 18 % — glossy tiles pick up room warmth/coolness
+ *    • Narrow bevel shadow (tiles feel polished flat)
+ *    • Low micro-variation (polished surfaces are uniform)
+ *
+ *  SATIN (roughness 0.25–0.65) — travertine, ceramic, subway, hex
+ *    • Medium range [0.15, 2.8]
+ *    • Moderate specular (threshold 1.7×, up to 55 %)
+ *    • Light-cast 12 %
+ *    • Standard bevel
+ *
+ *  MATTE (roughness > 0.65) — brick, concrete, plaster, terracotta
+ *    • Narrow range [0.28, 1.85] — flat Lambertian, no bright spots
+ *    • No specular
+ *    • Light-cast 6 % — matte surfaces barely reflect light color
+ *    • Strong bevel shadow (visible grout depth)
+ *    • Higher micro-variation (rough surfaces have more texture randomness)
+ */
+function paintSurface(
+  outputData: Uint8ClampedArray,
+  panoramaData: Uint8ClampedArray,
+  uvMap: UVPoint[],
+  tilePattern: TilePatternResult,
+): void {
+  if (uvMap.length === 0) return;
+
+  const roughness = tilePattern.roughness;
+
+  // ── PBR parameter tables driven by roughness ──────────────────────────────
+  const shadeLo   = roughness < 0.25 ? 0.08  : roughness < 0.65 ? 0.15  : 0.28;
+  const shadeHi   = roughness < 0.25 ? 4.0   : roughness < 0.65 ? 2.8   : 1.85;
+  const specThreshFactor = roughness < 0.25 ? 1.35 : roughness < 0.65 ? 1.65 : 99;
+  const specMaxStr       = roughness < 0.25 ? 0.90 : roughness < 0.65 ? 0.55 : 0.0;
+  const castInfluence    = roughness < 0.25 ? 0.18 : roughness < 0.65 ? 0.12 : 0.06;
+  const microAmp         = roughness < 0.25 ? 0.03 : roughness < 0.65 ? 0.06 : 0.09;
+  const groutDark        = roughness < 0.25 ? 0.78 : roughness < 0.65 ? 0.70 : 0.60;
+  const bevelFrac        = roughness < 0.25 ? 0.07 : roughness < 0.65 ? 0.10 : 0.14;
+
+  // ── Pass 1: gather surface lighting statistics (sampled) ──────────────────
+  const stride = Math.max(1, Math.floor(uvMap.length / 1500));
+  let sumL = 0, n = 0;
+  let brightR = 0, brightG = 0, brightB = 0, brightN = 0;
+  // Detect light direction from bright-pixel center-of-mass
+  let brightSumX = 0, brightSumY = 0;
+
+  for (let i = 0; i < uvMap.length; i += stride) {
+    const { px, py } = uvMap[i];
+    const idx = (py * COMP_W + px) * 4;
+    const r = panoramaData[idx], g = panoramaData[idx + 1], b = panoramaData[idx + 2];
+    const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    sumL += lum; n++;
+    if (lum > 180) {
+      brightR += r; brightG += g; brightB += b; brightN++;
+      brightSumX += px; brightSumY += py;
+    }
+  }
+
+  const meanL = Math.max(1, sumL / n);
+
+  // Light color cast
+  let castR = 1, castG = 1, castB = 1;
+  if (brightN > 5) {
+    const bMean = (brightR + brightG + brightB) / (3 * brightN);
+    if (bMean > 1) {
+      castR = (brightR / brightN) / bMean;
+      castG = (brightG / brightN) / bMean;
+      castB = (brightB / brightN) / bMean;
+    }
+  }
+
+  // Dominant light direction (0..1 in UV space)
+  const lightCX = brightN > 0 ? brightSumX / brightN / COMP_W : 0.5;
+  const lightCY = brightN > 0 ? brightSumY / brightN / COMP_H : 0.3;
+
+  const {
+    data: pat, width: pW, height: pH,
+    tileWidthMeters: twM, tileHeightMeters: thM,
+    groutRGB: [gR, gG, gB],
+    drawW, drawH, cellW, cellH,
+  } = tilePattern;
+
+  const bevelW = drawW * bevelFrac;
+  const bevelH = drawH * bevelFrac;
+
+  // ── Pass 2: per-pixel PBR shading ─────────────────────────────────────────
+  for (const { px, py, su, sv } of uvMap) {
+    const origIdx = (py * COMP_W + px) * 4;
+    const oR = panoramaData[origIdx];
+    const oG = panoramaData[origIdx + 1];
+    const oB = panoramaData[origIdx + 2];
+    const oL = 0.2126 * oR + 0.7152 * oG + 0.0722 * oB;
+
+    // ── Sample tile pattern ──────────────────────────────────────────────────
+    const uFull = ((su / twM) % 1 + 1) % 1;
+    const vFull = ((sv / thM) % 1 + 1) % 1;
+    const srcX = Math.min(Math.floor(uFull * pW), pW - 1);
+    const srcY = Math.min(Math.floor(vFull * pH), pH - 1);
+    const si = (srcY * pW + srcX) * 4;
+    const tR = pat[si], tG = pat[si + 1], tB = pat[si + 2];
+
+    // ── Grout detection ──────────────────────────────────────────────────────
+    const cDist = Math.abs(tR - gR) + Math.abs(tG - gG) + Math.abs(tB - gB);
+    const isGrout = cDist < 28;
+
+    // ── Bevel shadow (stronger for matte, shallower for glossy) ─────────────
+    let bevelFactor = 1.0;
+    if (!isGrout) {
+      const uCell = (uFull * pW) % cellW;
+      const vCell = (vFull * pH) % cellH;
+      const edgeDist = Math.min(uCell, drawW - uCell, vCell, drawH - vCell);
+      if (edgeDist < bevelW) {
+        const darkEdge = roughness < 0.25 ? 0.88 : roughness < 0.65 ? 0.82 : 0.74;
+        bevelFactor = darkEdge + (1 - darkEdge) * (edgeDist / bevelW);
+      }
+    }
+
+    // ── Per-tile micro-variation ─────────────────────────────────────────────
+    const tidU = Math.floor(su / twM + 10000);
+    const tidV = Math.floor(sv / thM + 10000);
+    const hv = Math.sin(tidU * 127.1 + tidV * 311.7) * 43758.5453;
+    const micro = 1.0 - microAmp / 2 + microAmp * (hv - Math.floor(hv));
+
+    // ── Diffuse shading (photo luminance → tile shade) ───────────────────────
+    const shade = Math.max(shadeLo, Math.min(shadeHi, oL / meanL));
+
+    // ── Directional highlight for glossy tiles ───────────────────────────────
+    // Pixels closer to the detected light source get a gentle extra boost
+    let directional = 1.0;
+    if (roughness < 0.4) {
+      const dx = px / COMP_W - lightCX;
+      const dy = py / COMP_H - lightCY;
+      const dist2 = dx * dx + dy * dy;
+      directional = 1.0 + (roughness < 0.25 ? 0.15 : 0.08) * Math.exp(-dist2 * 8);
+    }
+
+    // ── Specular highlight ───────────────────────────────────────────────────
+    const maxC = Math.max(oR, oG, oB), minC = Math.min(oR, oG, oB);
+    const sat = maxC - minC;
+    const specThresh = meanL * specThreshFactor;
+    const specStrength = specMaxStr > 0 && oL > specThresh && sat < 50
+      ? Math.min(specMaxStr, (oL - specThresh) / (meanL * 0.7) * specMaxStr)
+      : 0;
+
+    // ── Grout ────────────────────────────────────────────────────────────────
+    const groutMul = isGrout ? groutDark : 1.0;
+
+    // ── Combine ──────────────────────────────────────────────────────────────
+    const baseMul = shade * micro * bevelFactor * groutMul * directional;
+    const baseR = tR * baseMul * (1 - castInfluence + castInfluence * castR);
+    const baseG = tG * baseMul * (1 - castInfluence + castInfluence * castG);
+    const baseB = tB * baseMul * (1 - castInfluence + castInfluence * castB);
+
+    // Specular: lerp base toward original bright pixel (for glossy only)
+    let outR = baseR + (oR - baseR) * specStrength;
+    let outG = baseG + (oG - baseG) * specStrength;
+    let outB = baseB + (oB - baseB) * specStrength;
+
+    outputData[origIdx]     = outR < 0 ? 0 : outR > 255 ? 255 : outR;
+    outputData[origIdx + 1] = outG < 0 ? 0 : outG > 255 ? 255 : outG;
+    outputData[origIdx + 2] = outB < 0 ? 0 : outB > 255 ? 255 : outB;
+    outputData[origIdx + 3] = 255;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Composite hook — loads panorama, builds UV maps, drives repaints
+// ---------------------------------------------------------------------------
+function usePanoComposite(
+  panoramaUrl: string,
+  surfaces: PanoSurface[],
+  tileImages: Map<string, HTMLImageElement>,
+  tileSettings: TileSettings,
+  layout: RoomLayout | null,
+): { texture: THREE.CanvasTexture | null; loading: boolean; compositeCanvas: HTMLCanvasElement | null } {
+  const panoramaDataRef = useRef<ImageData | null>(null);
+  const uvMapsRef = useRef<Map<SurfaceName, UVPoint[]>>(new Map());
+  const loadedMaskKeysRef = useRef<Set<string>>(new Set());
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const textureRef = useRef<THREE.CanvasTexture | null>(null);
+  const [version, setVersion] = useState(0);
+  const [loading, setLoading] = useState(true);
+
+  const bumpVersion = useCallback(() => setVersion((v) => v + 1), []);
+
+  // Load base panorama
+  useEffect(() => {
+    setLoading(true);
+    const image = new Image();
+    image.crossOrigin = 'anonymous';
+    image.onload = () => {
+      const canvas = document.createElement('canvas');
+      canvas.width = COMP_W; canvas.height = COMP_H;
+      const ctx = canvas.getContext('2d')!;
+      ctx.drawImage(image, 0, 0, COMP_W, COMP_H);
+      panoramaDataRef.current = ctx.getImageData(0, 0, COMP_W, COMP_H);
+      if (!canvasRef.current) {
+        const out = document.createElement('canvas');
+        out.width = COMP_W; out.height = COMP_H;
+        canvasRef.current = out;
+      }
+      bumpVersion();
+    };
+    image.src = panoramaUrl;
+  }, [panoramaUrl, bumpVersion]);
+
+  // Load surface masks and build UV maps
+  useEffect(() => {
+    loadedMaskKeysRef.current.clear();
+    uvMapsRef.current.clear();
+
+    surfaces.forEach((surface) => {
+      const key = `${surface.name}:${surface.maskUrl}`;
+      if (loadedMaskKeysRef.current.has(key)) return;
+      loadedMaskKeysRef.current.add(key);
+
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        const canvas = document.createElement('canvas');
+        canvas.width = COMP_W; canvas.height = COMP_H;
+        const ctx = canvas.getContext('2d')!;
+        ctx.drawImage(img, 0, 0, COMP_W, COMP_H);
+        const maskImage = ctx.getImageData(0, 0, COMP_W, COMP_H);
+        uvMapsRef.current.set(surface.name, buildUVMap(maskImage.data, surface.name, layout));
+        bumpVersion();
+      };
+      img.src = surface.maskUrl;
+    });
+  }, [surfaces, layout, bumpVersion]);
+
+  // Repaint whenever version / surfaces / settings change
+  useEffect(() => {
+    const panoramaData = panoramaDataRef.current;
+    const outputCanvas = canvasRef.current;
+    if (!panoramaData || !outputCanvas) return;
+
+    const outputPixels = new Uint8ClampedArray(panoramaData.data);
+
+    surfaces.forEach((surface) => {
+      if (!surface.materialId) return;
+      const tileImage = tileImages.get(surface.materialId);
+      const uvMap = uvMapsRef.current.get(surface.name);
+      if (!tileImage || !uvMap) return;
+
+      const tilePattern = buildTilePattern(tileImage, tileSettings, surface.roughness ?? 0.5);
+      paintSurface(outputPixels, panoramaData.data, uvMap, tilePattern);
+    });
+
+    const ctx = outputCanvas.getContext('2d')!;
+    ctx.putImageData(new ImageData(outputPixels, COMP_W, COMP_H), 0, 0);
+
+    if (!textureRef.current) {
+      textureRef.current = new THREE.CanvasTexture(outputCanvas);
+      textureRef.current.colorSpace = THREE.SRGBColorSpace;
+    } else {
+      textureRef.current.needsUpdate = true;
+    }
+
+    setLoading(false);
+  }, [version, surfaces, tileImages, tileSettings]);
+
+  useEffect(() => () => { textureRef.current?.dispose(); }, []);
+
+  return { texture: textureRef.current, loading, compositeCanvas: canvasRef.current };
+}
+
+// ---------------------------------------------------------------------------
+// Three.js panorama sphere
+// ---------------------------------------------------------------------------
+function PanoSphere({ texture }: { texture: THREE.CanvasTexture | null }) {
+  const materialRef = useRef<THREE.MeshBasicMaterial>(null);
+
+  useEffect(() => {
+    if (!materialRef.current || !texture) return;
+    materialRef.current.map = texture;
+    materialRef.current.needsUpdate = true;
+  }, [texture]);
+
+  return (
+    <mesh scale={[-1, 1, 1]}>
+      <sphereGeometry args={[50, 64, 32]} />
+      <meshBasicMaterial ref={materialRef} side={THREE.BackSide} depthWrite={false} />
+    </mesh>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Public component
+// ---------------------------------------------------------------------------
+export interface PanoramaViewerProps {
+  panoramaUrl: string;
+  surfaces: PanoSurface[];
+  tileImages: Map<string, HTMLImageElement>;
+  tileSettings: TileSettings;
+  selectedSurface: SurfaceName | null;
+  layout?: RoomLayout | null;
+  onCompositeCanvas?: (canvas: HTMLCanvasElement) => void;
+}
+
+export default function PanoramaViewer({
+  panoramaUrl,
+  surfaces,
+  tileImages,
+  tileSettings,
+  selectedSurface,
+  layout = null,
+  onCompositeCanvas,
+}: PanoramaViewerProps) {
+  const { texture, loading, compositeCanvas } = usePanoComposite(
+    panoramaUrl, surfaces, tileImages, tileSettings, layout,
+  );
+
+  // Expose composite canvas to parent for compare view
+  useEffect(() => {
+    if (compositeCanvas && onCompositeCanvas) onCompositeCanvas(compositeCanvas);
+  }, [compositeCanvas, onCompositeCanvas]);
+
+  return (
+    <div className="relative h-full w-full bg-zinc-950">
+      {loading && (
+        <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center">
+          <div className="flex items-center gap-2 bg-black/70 backdrop-blur-sm rounded-full px-4 py-2 text-sm text-white">
+            <svg className="animate-spin" width="14" height="14" viewBox="0 0 14 14" fill="none">
+              <circle cx="7" cy="7" r="6" stroke="white" strokeWidth="1.5" strokeDasharray="10 10" strokeLinecap="round"/>
+            </svg>
+            Loading panorama…
+          </div>
+        </div>
+      )}
+
+      <Canvas
+        gl={{ antialias: true }}
+        camera={{ position: [0.01, 0, 0.01], fov: 75, near: 0.1, far: 200 }}
+      >
+        <PanoSphere texture={texture} />
+        <OrbitControls
+          enablePan={false}
+          enableZoom={true}
+          rotateSpeed={-0.3}
+          zoomSpeed={0.5}
+          target={[0, 0, 0]}
+          minPolarAngle={0.1}
+          maxPolarAngle={Math.PI - 0.1}
+          minDistance={0.1}
+          maxDistance={20}
+        />
+      </Canvas>
+
+      <div className="pointer-events-none absolute bottom-3 right-3 text-[10px] text-white/30 bg-black/30 backdrop-blur-sm px-2.5 py-1 rounded-full">
+        Drag · Scroll to zoom
+      </div>
+    </div>
+  );
+}

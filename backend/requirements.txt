@@ -1,0 +1,15 @@
+fastapi==0.115.0
+uvicorn[standard]==0.30.0
+python-multipart==0.0.9
+pillow==10.4.0
+opencv-python-headless==4.10.0.84
+numpy==1.26.4
+scipy==1.14.0
+torch>=2.1.0
+torchvision>=0.16.0
+
+# Mask2Former, Mask2Former, GroundingDINO, Depth Anything V2
+transformers>=4.40.0
+
+# SAM 2.1 hiera-large — best instance segmentation
+# pip install git+https://github.com/facebookresearch/sam2.git

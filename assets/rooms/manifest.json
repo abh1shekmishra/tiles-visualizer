@@ -1,0 +1,114 @@
+{
+  "rooms": [
+    {
+      "id": "room_1",
+      "label": "Modern Living Room",
+      "image_url": "/static/rooms/room_1.jpg",
+      "thumbnail_url": "/static/rooms/room_1.jpg",
+      "surfaces": [
+        {
+          "name": "floor",
+          "label": "Floor",
+          "mask_url": "/static/rooms/room_1_mask_floor.png"
+        },
+        {
+          "name": "wall",
+          "label": "Wall",
+          "mask_url": "/static/rooms/room_1_mask_wall.png"
+        },
+        {
+          "name": "ceiling",
+          "label": "Ceiling",
+          "mask_url": "/static/rooms/room_1_mask_ceiling.png"
+        }
+      ]
+    },
+    {
+      "id": "room_2",
+      "label": "Bedroom",
+      "image_url": "/static/rooms/room_2.jpg",
+      "thumbnail_url": "/static/rooms/room_2.jpg",
+      "surfaces": [
+        {
+          "name": "floor",
+          "label": "Floor",
+          "mask_url": "/static/rooms/room_2_mask_floor.png"
+        },
+        {
+          "name": "wall",
+          "label": "Wall",
+          "mask_url": "/static/rooms/room_2_mask_wall.png"
+        },
+        {
+          "name": "ceiling",
+          "label": "Ceiling",
+          "mask_url": "/static/rooms/room_2_mask_ceiling.png"
+        }
+      ]
+    },
+    {
+      "id": "room_3",
+      "label": "Bathroom",
+      "image_url": "/static/rooms/room_3.jpg",
+      "thumbnail_url": "/static/rooms/room_3.jpg",
+      "surfaces": [
+        {
+          "name": "floor",
+          "label": "Floor",
+          "mask_url": "/static/rooms/room_3_mask_floor.png"
+        },
+        {
+          "name": "wall",
+          "label": "Wall",
+          "mask_url": "/static/rooms/room_3_mask_wall.png"
+        },
+        {
+          "name": "ceiling",
+          "label": "Ceiling",
+          "mask_url": "/static/rooms/room_3_mask_ceiling.png"
+        }
+      ]
+    },
+    {
+      "id": "room_4",
+      "label": "Kitchen",
+      "image_url": "/static/rooms/room_4.jpg",
+      "thumbnail_url": "/static/rooms/room_4.jpg",
+      "surfaces": [
+        {
+          "name": "floor",
+          "label": "Floor",
+          "mask_url": "/static/rooms/room_4_mask_floor.png"
+        },
+        {
+          "name": "wall",
+          "label": "Wall",
+          "mask_url": "/static/rooms/room_4_mask_wall.png"
+        },
+        {
+          "name": "ceiling",
+          "label": "Ceiling",
+          "mask_url": "/static/rooms/room_4_mask_ceiling.png"
+        }
+      ]
+    },
+    {
+      "id": "room_5",
+      "label": "Dining Room",
+      "image_url": "/static/rooms/room_5.jpg",
+      "thumbnail_url": "/static/rooms/room_5.jpg",
+      "surfaces": [
+        {
+          "name": "floor",
+          "label": "Floor",
+          "mask_url": "/static/rooms/room_5_mask_floor.png"
+        },
+        {
+          "name": "wall",
+          "label": "Wall",
+          "mask_url": "/static/rooms/room_5_mask_wall.png"
+        }
+      ]
+    }
+  ]
+}
