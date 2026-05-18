@@ -74,11 +74,35 @@ export default function Room2DViewer({ room, onBack }: Props) {
         ctx.drawImage(maskImg, 0, 0, img.naturalWidth, img.naturalHeight);
         const imgData = ctx.getImageData(0, 0, img.naturalWidth, img.naturalHeight);
         maskDataRef.current.set(s.name, imgData);
+      }));
+
+      // Arbitrate overlapping masks: for any pixel claimed by multiple
+      // surfaces (e.g., at the floor/wall seam, both VitMatte alphas may
+      // be > 0), the highest-alpha surface wins. Losers get alpha=0. This
+      // prevents "double painting" where two surface tiles bleed together
+      // at the corner.
+      const W = img.naturalWidth, H = img.naturalHeight;
+      const names = room.surfaces.map(s => s.name);
+      const datas = names.map(n => maskDataRef.current.get(n)!.data);
+      for (let i = 0; i < W * H * 4; i += 4) {
+        let maxA = 0, winner = -1;
+        for (let s = 0; s < datas.length; s++) {
+          const a = datas[s][i];
+          if (a > maxA) { maxA = a; winner = s; }
+        }
+        for (let s = 0; s < datas.length; s++) {
+          if (s !== winner) datas[s][i] = 0;
+        }
+      }
+
+      // Now compute AO per surface from the ARBITRATED mask.
+      for (const s of room.surfaces) {
+        const data = maskDataRef.current.get(s.name)!.data;
         aoMapsRef.current.set(
           s.name,
-          computeAOMap(imgData.data, img.naturalWidth, img.naturalHeight, AO_RADIUS),
+          computeAOMap(data, W, H, AO_RADIUS),
         );
-      }));
+      }
 
       // Optional depth map for depth-aware tile scaling.
       if (room.depth_url) {
@@ -310,16 +334,22 @@ function applyTile(
   const bevelFr  = roughness < 0.25 ? 0.07 : roughness < 0.65 ? 0.10 : 0.14;
   const bevelW   = drawW * bevelFr;
 
-  // Pass 1: statistics
+  // Pass 1: statistics + dominant light center-of-mass
   let sumL = 0, n = 0;
   let bR = 0, bG = 0, bB = 0, bN = 0;
+  let bSumX = 0, bSumY = 0;       // bright-pixel center-of-mass → light direction
   const STRIDE = Math.max(1, Math.floor(W * H / 2000));
   for (let i = 0; i < W * H * 4; i += 4 * STRIDE) {
     if (mask[i] < 128) continue;
     const r = pixels[i], g = pixels[i+1], b = pixels[i+2];
     const l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
     sumL += l; n++;
-    if (l > 180) { bR += r; bG += g; bB += b; bN++; }
+    if (l > 180) {
+      bR += r; bG += g; bB += b; bN++;
+      const px = (i >> 2) % W;
+      const py = (i >> 2) / W | 0;
+      bSumX += px; bSumY += py;
+    }
   }
   const meanL = Math.max(1, n > 0 ? sumL / n : 128);
   let castR = 1, castG = 1, castB = 1;
@@ -327,6 +357,9 @@ function applyTile(
     const bM = (bR + bG + bB) / (3 * bN);
     if (bM > 1) { castR = (bR/bN)/bM; castG = (bG/bN)/bM; castB = (bB/bN)/bM; }
   }
+  // Normalize light center into [0,1] image coords; fallback to upper-center.
+  const lightCX = bN > 0 ? (bSumX / bN) / W : 0.5;
+  const lightCY = bN > 0 ? (bSumY / bN) / H : 0.3;
 
   // Pass 2: paint
   const tileWPx = settings.widthMm * (W / 500);
@@ -374,7 +407,8 @@ function applyTile(
   for (let y = 0; y < H; y++) {
     for (let x = 0; x < W; x++) {
       const i = (y * W + x) * 4;
-      if (mask[i] < 128) continue;
+      const maskAlpha = mask[i];
+      if (maskAlpha < 8) continue;   // fully background
 
       const oR = pixels[i], oG = pixels[i+1], oB = pixels[i+2];
       const oL = 0.2126 * oR + 0.7152 * oG + 0.0722 * oB;
@@ -419,6 +453,17 @@ function applyTile(
       const spec = specMax > 0 && oL > meanL * specTF && sat < 50
         ? Math.min(specMax, (oL - meanL * specTF) / (meanL * 0.7) * specMax) : 0;
 
+      // Directional highlight from the photo's dominant bright region —
+      // gives glossy tiles a subtle bias toward the light source so the
+      // synthesized surface picks up the same lighting direction as the photo.
+      let directional = 1.0;
+      if (roughness < 0.4) {
+        const ddx = x / W - lightCX;
+        const ddy = y / H - lightCY;
+        const dist2 = ddx * ddx + ddy * ddy;
+        directional = 1.0 + (roughness < 0.25 ? 0.18 : 0.10) * Math.exp(-dist2 * 6);
+      }
+
       // Corner AO: darken tile pixels near surface boundaries (the "contact
       // shadow" you see where floor meets wall, etc.). Skip for glossy
       // tiles where it reads as dirt instead of shadow.
@@ -426,7 +471,7 @@ function applyTile(
         ? aoFactor(ao, pidx, AO_RADIUS, roughness > 0.65 ? 0.55 : 0.70)
         : 1.0;
 
-      const mul = shade * micro * bevel * groutMul * aoF;
+      const mul = shade * micro * bevel * groutMul * aoF * directional;
       const baseR = tR * mul * (1 - cast + cast * castR);
       const baseG = tG * mul * (1 - cast + cast * castG);
       const baseB = tB * mul * (1 - cast + cast * castB);
@@ -435,9 +480,17 @@ function applyTile(
       const outG = baseG + (oG - baseG) * spec;
       const outB = baseB + (oB - baseB) * spec;
 
-      pixels[i]   = outR < 0 ? 0 : outR > 255 ? 255 : outR;
-      pixels[i+1] = outG < 0 ? 0 : outG > 255 ? 255 : outG;
-      pixels[i+2] = outB < 0 ? 0 : outB > 255 ? 255 : outB;
+      // Soft-blend tile vs original by ViTMatte alpha — feathers boundaries
+      // at carpets, baseboards, fabric, plants. Pure 1.0 inside, smooth
+      // falloff toward 0 outside.
+      const alpha = maskAlpha / 255;
+      const finalR = outR * alpha + oR * (1 - alpha);
+      const finalG = outG * alpha + oG * (1 - alpha);
+      const finalB = outB * alpha + oB * (1 - alpha);
+
+      pixels[i]   = finalR < 0 ? 0 : finalR > 255 ? 255 : finalR;
+      pixels[i+1] = finalG < 0 ? 0 : finalG > 255 ? 255 : finalG;
+      pixels[i+2] = finalB < 0 ? 0 : finalB > 255 ? 255 : finalB;
     }
   }
 }

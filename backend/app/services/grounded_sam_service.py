@@ -75,11 +75,29 @@ def _lazy_load():
     logger.info("Grounded-SAM2 ready.")
 
 
+# Richer prompt families — GroundingDINO needs concrete visual nouns. The
+# bare class names (floor / wall / ceiling) work but miss specialty cases
+# (kitchens with cabinetry, bathrooms with tile-clad walls, rooms with rugs
+# on the floor). Multiple synonymous prompts per category gives the model
+# many shots at recognizing the surface and we vote/merge the boxes.
+SURFACE_PROMPTS: dict[str, list[str]] = {
+    "floor":   ["floor", "tile floor", "wood floor", "hardwood floor",
+                "marble floor", "tiled floor", "carpet", "rug",
+                "stone floor", "concrete floor"],
+    "wall":    ["wall", "painted wall", "tile wall", "tiled wall",
+                "brick wall", "wallpapered wall", "wood paneling",
+                "kitchen backsplash", "stone wall"],
+    "ceiling": ["ceiling", "painted ceiling", "white ceiling",
+                "wood ceiling", "drop ceiling", "vaulted ceiling",
+                "beam ceiling", "tin ceiling"],
+}
+
+
 def segment_surfaces(
     image_rgb: np.ndarray,
     surfaces: list[str] | None = None,
-    box_threshold: float = 0.25,
-    text_threshold: float = 0.20,
+    box_threshold: float = 0.18,
+    text_threshold: float = 0.18,
 ) -> dict[str, np.ndarray]:
     """
     Detect and mask the requested room surfaces using GroundingDINO + SAM2.
@@ -88,7 +106,9 @@ def segment_surfaces(
     ----------
     image_rgb : HxWx3 uint8 RGB
     surfaces  : list of surface names to detect, default ["floor","wall","ceiling"]
-    box_threshold : GroundingDINO box confidence threshold
+    box_threshold : GroundingDINO box confidence threshold (lowered to 0.18
+                    so cluttered scenes still surface a hit; we filter false
+                    positives with SAM2's mask quality + GrabCut later)
     text_threshold: GroundingDINO text matching threshold
 
     Returns
@@ -110,8 +130,17 @@ def segment_surfaces(
     H, W = image_rgb.shape[:2]
     pil_image = Image.fromarray(image_rgb)
 
-    # GroundingDINO expects ". "-separated prompts ending with "."
-    text_prompt = " . ".join(surfaces) + " ."
+    # Build the full prompt by concatenating the synonym list for each
+    # requested surface. Keep a reverse-lookup so we can map detected labels
+    # back to the canonical surface name.
+    all_phrases: list[str] = []
+    phrase_to_surface: dict[str, str] = {}
+    for s in surfaces:
+        synonyms = SURFACE_PROMPTS.get(s, [s])
+        for p in synonyms:
+            all_phrases.append(p)
+            phrase_to_surface[p.lower()] = s
+    text_prompt = " . ".join(all_phrases) + " ."
 
     inputs = _dino_processor(images=pil_image, text=text_prompt, return_tensors="pt")
     # Move inputs to same device as model
@@ -139,14 +168,29 @@ def segment_surfaces(
             target_sizes=[(H, W)],
         )[0]
 
-    # Group detected boxes by surface name
+    # Group detected boxes by canonical surface name using the synonym map.
     boxes_by_surface: dict[str, list[list[float]]] = {s: [] for s in surfaces}
     for label, box in zip(results["labels"], results["boxes"]):
-        label_lower = label.lower().strip()
-        for surface in surfaces:
-            if surface in label_lower:
-                boxes_by_surface[surface].append(box.tolist())
-                break
+        ll = label.lower().strip()
+        matched: str | None = None
+        # Exact-phrase match first
+        if ll in phrase_to_surface:
+            matched = phrase_to_surface[ll]
+        else:
+            # Substring match — handles GroundingDINO's tendency to return
+            # the longest matching span ("painted wall" vs "wall").
+            for phrase, surface in phrase_to_surface.items():
+                if phrase in ll or ll in phrase:
+                    matched = surface
+                    break
+            if matched is None:
+                # Final fallback: canonical surface names as tokens.
+                for surface in surfaces:
+                    if surface in ll:
+                        matched = surface
+                        break
+        if matched:
+            boxes_by_surface[matched].append(box.tolist())
 
     logger.info(
         "GroundingDINO detections: %s",

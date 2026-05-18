@@ -190,10 +190,15 @@ def refine_mask(
     image_rgb: np.ndarray,
     coarse_mask: np.ndarray,
     use_grabcut: bool = True,
+    use_matting: bool = True,
 ) -> np.ndarray:
     """
     Full refinement pipeline:
-      coarse_mask → GrabCut → morphological cleanup
+      coarse_mask → GrabCut → morphological cleanup → ViTMatte alpha matting
+
+    Returns an alpha mask (0..255 uint8). If ViTMatte is enabled and
+    available, the boundary will be feathered with sub-pixel alpha values.
+    Otherwise the output is hard-binary (0 or 255).
     """
     if not coarse_mask.any():
         return coarse_mask.copy()
@@ -204,4 +209,17 @@ def refine_mask(
         mask = coarse_mask.copy()
 
     mask = morphological_cleanup(mask)
+
+    # Final pass: ViTMatte for fuzzy/sub-pixel boundaries (carpet edges,
+    # baseboards, plants, fabric, etc.). Falls back silently if the model
+    # isn't installed.
+    if use_matting:
+        try:
+            from app.services.matting_service import compute_alpha_matte
+            alpha = compute_alpha_matte(image_rgb, mask)
+            if alpha is not None:
+                mask = alpha
+        except Exception as exc:
+            print(f"[refine] matting skipped: {exc}")
+
     return mask

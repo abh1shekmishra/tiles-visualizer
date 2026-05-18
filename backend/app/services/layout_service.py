@@ -143,6 +143,77 @@ class LayoutResult:
 
 # --- LGT-Net inference ---------------------------------------------------
 
+def simplify_floor_polygon(
+    poly: np.ndarray,
+    min_edge_m: float = 0.30,
+    angle_tol_rad: float = np.deg2rad(8),
+) -> np.ndarray:
+    """Clean up over-segmented floor polygons from LGT-Net's manhattan
+    post-processing. Two passes, each repeating until stable:
+
+      1. Remove a vertex if the angle at that vertex is nearly 180° (the
+         two adjacent edges are essentially collinear).
+      2. Remove the shorter neighbour of any edge below `min_edge_m` — small
+         alcove/jog artifacts that came from depth noise, not real geometry.
+
+    Always keeps at least 4 vertices.
+    """
+    pts = [tuple(p) for p in poly]
+    if len(pts) <= 4:
+        return np.asarray(pts, dtype=np.float64)
+
+    def edge_len(a, b):
+        return float(np.hypot(b[0] - a[0], b[1] - a[1]))
+
+    def angle_at(prev, here, nxt):
+        # angle between (prev→here) and (here→nxt). Returns π when collinear.
+        ax, ay = here[0] - prev[0], here[1] - prev[1]
+        bx, by = nxt[0] - here[0], nxt[1] - here[1]
+        la, lb = float(np.hypot(ax, ay)), float(np.hypot(bx, by))
+        if la < 1e-9 or lb < 1e-9:
+            return np.pi
+        cos_t = (ax * bx + ay * by) / (la * lb)
+        cos_t = max(-1.0, min(1.0, cos_t))
+        return float(np.arccos(cos_t))
+
+    # Pass 1 — drop near-collinear vertices.
+    changed = True
+    while changed and len(pts) > 4:
+        changed = False
+        for i in range(len(pts)):
+            prev = pts[i - 1]
+            here = pts[i]
+            nxt = pts[(i + 1) % len(pts)]
+            turn = angle_at(prev, here, nxt)
+            # Collinear if the turn angle is ~0 (straight through)
+            if turn < angle_tol_rad:
+                del pts[i]
+                changed = True
+                break
+
+    # Pass 2 — drop a vertex from any short edge (keep the one whose other
+    # neighbour edge is longer, i.e. delete the more-redundant endpoint).
+    changed = True
+    while changed and len(pts) > 4:
+        changed = False
+        for i in range(len(pts)):
+            a = pts[i]
+            b = pts[(i + 1) % len(pts)]
+            if edge_len(a, b) < min_edge_m:
+                # Remove whichever endpoint has a shorter OTHER edge —
+                # that's the artifact corner, the other is the real corner.
+                len_before_a = edge_len(pts[i - 1], a)
+                len_after_b = edge_len(b, pts[(i + 2) % len(pts)])
+                if len_before_a < len_after_b:
+                    del pts[i]
+                else:
+                    del pts[(i + 1) % len(pts)]
+                changed = True
+                break
+
+    return np.asarray(pts, dtype=np.float64)
+
+
 def detect_layout(
     panorama_path: str,
     ckpt_path: str = DEFAULT_CKPT,
@@ -181,6 +252,9 @@ def detect_layout(
 
     # LGT's plan_y=1 is unit-floor distance; scale to meters by camera height.
     floor_polygon_m = floor_polygon_norm * camera_height_m
+
+    # Drop tiny jogs / collinear vertices that came from depth noise.
+    floor_polygon_m = simplify_floor_polygon(floor_polygon_m)
 
     # ratio = ceil_height_above_camera / camera_height
     room_height_m = camera_height_m * (1.0 + ratio)

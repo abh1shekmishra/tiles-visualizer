@@ -1,12 +1,10 @@
 """
 Semantic segmentation — best available model per availability.
 
-Priority:
-  1. Mask2Former swin-large (ADE20K semantic, 56.1 mIoU) — BEST
-  2. SegFormer-b2 (ADE20K, 46.5 mIoU)                   — FALLBACK
-
-Both use the same ADE20K 150-class label space so all downstream
-surface-class logic (ADE_FLOOR_IDS, ADE_WALL_IDS, etc.) is unchanged.
+Priority (all on ADE20K 150-class label space, downstream IDs unchanged):
+  1. OneFormer DINAT-Large (ADE20K semantic, 58.4 mIoU)  — BEST
+  2. Mask2Former swin-large (56.1 mIoU)                  — FALLBACK
+  3. SegFormer-b2 (46.5 mIoU)                            — LAST RESORT
 """
 from __future__ import annotations
 
@@ -30,21 +28,44 @@ ADE_FURNITURE_IDS = {
 
 # ── Lazy-loaded model state ───────────────────────────────────────────────────
 
-_backend: str | None = None   # "mask2former" | "segformer"
+_backend: str | None = None   # "oneformer" | "mask2former" | "segformer"
 _processor = None
 _model = None
 _torch = None
+_device = None
 
 
 def _lazy_load():
-    global _backend, _processor, _model, _torch
+    global _backend, _processor, _model, _torch, _device
     if _model is not None:
         return
 
     import torch
     _torch = torch
+    _device = "cuda" if torch.cuda.is_available() else "cpu"
+    import logging
+    log = logging.getLogger(__name__)
 
-    # ── Try Mask2Former first (best quality) ──────────────────────────────────
+    # ── 1) OneFormer DINAT-Large — best quality on ADE20K ────────────────────
+    try:
+        from transformers import (  # type: ignore
+            OneFormerProcessor,
+            OneFormerForUniversalSegmentation,
+        )
+        from app.config import ONEFORMER_MODEL
+
+        log.info("Loading OneFormer (%s) on %s …", ONEFORMER_MODEL, _device)
+        _processor = OneFormerProcessor.from_pretrained(ONEFORMER_MODEL)
+        _model = OneFormerForUniversalSegmentation.from_pretrained(
+            ONEFORMER_MODEL
+        ).to(_device).eval()
+        _backend = "oneformer"
+        log.info("OneFormer loaded.")
+        return
+    except Exception as exc:
+        log.warning("OneFormer unavailable (%s) — trying Mask2Former.", exc)
+
+    # ── 2) Mask2Former swin-large ─────────────────────────────────────────────
     try:
         from transformers import (  # type: ignore
             AutoImageProcessor,
@@ -55,16 +76,13 @@ def _lazy_load():
         _processor = AutoImageProcessor.from_pretrained(MASK2FORMER_MODEL)
         _model = Mask2FormerForUniversalSegmentation.from_pretrained(
             MASK2FORMER_MODEL
-        ).eval()
+        ).to(_device).eval()
         _backend = "mask2former"
         return
     except Exception as exc:
-        import logging
-        logging.getLogger(__name__).warning(
-            "Mask2Former unavailable (%s) — falling back to SegFormer-b2.", exc
-        )
+        log.warning("Mask2Former unavailable (%s) — falling back to SegFormer-b2.", exc)
 
-    # ── Fallback: SegFormer-b2 ────────────────────────────────────────────────
+    # ── 3) Fallback: SegFormer-b2 ─────────────────────────────────────────────
     from transformers import (  # type: ignore
         SegformerImageProcessor,
         SegformerForSemanticSegmentation,
@@ -73,24 +91,34 @@ def _lazy_load():
         "ADE20K_MODEL", "nvidia/segformer-b2-finetuned-ade-512-512"
     )
     _processor = SegformerImageProcessor.from_pretrained(_model_name)
-    _model = SegformerForSemanticSegmentation.from_pretrained(_model_name).eval()
+    _model = SegformerForSemanticSegmentation.from_pretrained(_model_name).to(_device).eval()
     _backend = "segformer"
 
 
 # ── Inference ─────────────────────────────────────────────────────────────────
+
+def _make_inputs(pil_image: Image.Image):
+    """Construct processor inputs, accounting for OneFormer's task token."""
+    if _backend == "oneformer":
+        return _processor(
+            images=pil_image, task_inputs=["semantic"], return_tensors="pt"
+        )
+    return _processor(images=pil_image, return_tensors="pt")
+
 
 def _infer(pil_image: Image.Image, target_hw: tuple[int, int]) -> np.ndarray:
     """Return HW uint16 array of ADE20K class ids at original resolution."""
     _lazy_load()
     H, W = target_hw
 
-    inputs = _processor(images=pil_image, return_tensors="pt")
+    inputs = _make_inputs(pil_image)
+    inputs = {k: v.to(_device) if hasattr(v, "to") else v for k, v in inputs.items()}
 
     with _torch.no_grad():
         outputs = _model(**inputs)
 
-    if _backend == "mask2former":
-        # post_process_semantic_segmentation returns a list of HW tensors
+    if _backend in ("oneformer", "mask2former"):
+        # Both expose post_process_semantic_segmentation with the same signature.
         seg = _processor.post_process_semantic_segmentation(
             outputs, target_sizes=[(H, W)]
         )[0]
@@ -143,24 +171,24 @@ def _segment_pano_tiled(
         crop = pano_rgb[:, cols, :]
         pil = Image.fromarray(crop).resize((tile_res, tile_res), Image.BICUBIC)
 
-        inputs = _processor(images=pil, return_tensors="pt")
+        inputs = _make_inputs(pil)
+        inputs = {k: v.to(_device) if hasattr(v, "to") else v for k, v in inputs.items()}
         with _torch.no_grad():
             outputs = _model(**inputs)
 
-        if _backend == "mask2former":
-            # For tiling we need raw logits; use a workaround
-            # Mask2Former stores logits in outputs.masks_queries_logits + class_queries_logits
-            # For simplicity with tiling, upsample class predictions instead
+        if _backend in ("oneformer", "mask2former"):
+            # Universal-segmentation models — use the high-level
+            # post-processor that handles its query-based outputs, then
+            # treat the result as a one-hot vote in the logit accumulator.
             seg = _processor.post_process_semantic_segmentation(
                 outputs, target_sizes=[(H, tile_w)]
             )[0].cpu().numpy().astype(np.int32)
-            # Scatter one-hot into logit_accum
             one_hot = np.zeros((num_classes, H, tile_w), dtype=np.float32)
             for cls in range(num_classes):
                 one_hot[cls][seg == cls] = 1.0
             logit_accum[:, :, cols] += one_hot * window_1d[None, None, :]
         else:
-            logits = outputs.logits  # 1×C×h×w
+            logits = outputs.logits  # 1×C×h×w (SegFormer)
             up = _torch.nn.functional.interpolate(
                 logits, size=(H, tile_w), mode="bilinear", align_corners=False
             )[0].cpu().numpy()

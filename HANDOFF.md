@@ -12,15 +12,18 @@ An interior room tile visualizer competing with **tilesview.ai**. Users pick a r
 
 ---
 
-## Current model stack (updated from v1)
+## Current model stack (updated each round; this section reflects the latest)
 
 | Stage | Model | Notes |
 |---|---|---|
-| Panorama room layout | **LGT-Net SWG-Transformer** (CVPR'22) | Replaces HorizonNet (Google Drive checkpoint went 404 in 2026). Supports non-Manhattan rooms. Trained on MatterportLayout. |
-| Surface segmentation | **Grounded-SAM2** = GroundingDINO base + SAM2.1 hiera-large | Best-of-class zero-shot text-prompted instance segmentation. |
-| Semantic refinement | Mask2Former swin-large (ADE20K, 56.1 mIoU) | Carves furniture/windows/doors out of geometry masks. Also fallback if Grounded-SAM2 misses a surface (e.g. cluttered kitchens). |
-| Depth (used by 2D-room shader) | Depth Anything V2 Large | Pre-computed once per room photo; output is `room_*_depth.png`. |
-| 2D-room boundary refinement | GrabCut | Snaps Mask2Former's blurry boundaries to real color edges. |
+| Panorama room layout | **LGT-Net SWG-Transformer** (CVPR'22), MatterportLayout | Now followed by **floor-polygon simplification** (drops < 30 cm jogs and < 8° collinear vertices) — fixes the "10 walls in a 4-wall bathroom" artifact. |
+| Surface segmentation (2D rooms) | **Grounded-SAM2** = GroundingDINO base + SAM2.1 hiera-large | Prompts enriched to 10 synonyms per surface (`"tile floor . wood floor . carpet . rug …"`) with `box_threshold=0.18` to recover floors in cluttered kitchen-like scenes. |
+| Boundary refinement (2D rooms) | **ViTMatte base** (`hustvl/vitmatte-base-distinctions-646`, CVPR'23) | Replaces GrabCut as the final mask refinement. Produces soft alpha mattes that feather at carpet/baseboard/plant edges. Renderer blends tile vs. original by alpha for seamless seams. |
+| Semantic refinement | **OneFormer DINAT-Large** (`shi-labs/oneformer_ade20k_dinat_large`, 58.4 mIoU) — primary. Mask2Former swin-large (56.1) fallback. SegFormer-b2 (46.5) last resort. | Carves furniture / windows / doors out of geometry masks. Also fills in for any surface Grounded-SAM2 missed (per-surface, not whole-image). |
+| Depth (2D-room shader scaling) | **Depth Anything V2 Large** | Pre-computed once per room photo; `room_*_depth.png`. Renderer integrates UV along rows/cols so distant tiles render smaller. |
+| Mask overlap arbitration (runtime) | argmax per pixel across surface alphas | If two surface mattes claim the same pixel (e.g. at the floor/wall seam), the higher-alpha surface wins. Prevents tile-on-tile bleed. |
+| Lighting (panorama) | Image-derived diffuse + corner AO + Phong specular from 5 extracted directional lights + **HDRI mirror reflection** (panorama sampled at the reflection direction with Fresnel weighting) | Polished marble floors actually mirror the room. |
+| Lighting (2D rooms) | Image-derived diffuse + corner AO + bright-region directional bias for glossy tiles | Specular highlights follow the photo's dominant light source. |
 
 ---
 
@@ -78,17 +81,29 @@ cd frontend && npm install && cd ..
 ### Step 8 — Pre-cache the HuggingFace models (huge first download)
 ```bash
 python -c "
-from transformers import AutoImageProcessor, Mask2FormerForUniversalSegmentation, AutoModelForZeroShotObjectDetection, pipeline
-print('Mask2Former swin-large (~840MB)…')
+from transformers import (
+    AutoImageProcessor, AutoModelForZeroShotObjectDetection,
+    Mask2FormerForUniversalSegmentation,
+    OneFormerProcessor, OneFormerForUniversalSegmentation,
+    VitMatteImageProcessor, VitMatteForImageMatting,
+    pipeline,
+)
+print('OneFormer DINAT-Large (~600MB)…')
+OneFormerProcessor.from_pretrained('shi-labs/oneformer_ade20k_dinat_large')
+OneFormerForUniversalSegmentation.from_pretrained('shi-labs/oneformer_ade20k_dinat_large')
+print('Mask2Former swin-large (~840MB, fallback)…')
 Mask2FormerForUniversalSegmentation.from_pretrained('facebook/mask2former-swin-large-ade-semantic')
 AutoImageProcessor.from_pretrained('facebook/mask2former-swin-large-ade-semantic')
 print('GroundingDINO base (~700MB)…')
 AutoModelForZeroShotObjectDetection.from_pretrained('IDEA-Research/grounding-dino-base')
+print('ViTMatte base distinctions (~360MB)…')
+VitMatteImageProcessor.from_pretrained('hustvl/vitmatte-base-distinctions-646')
+VitMatteForImageMatting.from_pretrained('hustvl/vitmatte-base-distinctions-646')
 print('Depth Anything V2 Large (~1.3GB)…')
 pipeline('depth-estimation', model='depth-anything/Depth-Anything-V2-Large-hf')
 print('Done')"
 ```
-Total ~2.8 GB of model weights — runs at network speed. SAM2 weights download lazily on first segment call (~800 MB extra).
+Total ~3.8 GB of model weights — runs at network speed. SAM2 weights download lazily on first segment call (~800 MB extra).
 
 ### Step 9 — Generate textures (real-world CC0 PBR + procedural paint colors)
 ```bash

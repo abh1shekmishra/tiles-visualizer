@@ -16,8 +16,12 @@ PANORAMA_DIR.mkdir(parents=True, exist_ok=True)
 # Install: pip install git+https://github.com/facebookresearch/sam2.git
 SAM_MODEL_TYPE = "facebook/sam2.1-hiera-large"
 
-# Mask2Former swin-large — best semantic segmentation on ADE20K (56.1 mIoU)
-# Replaces SegFormer-b2 (46.5 mIoU).  Falls back to SegFormer if unavailable.
+# OneFormer DINAT-Large — current best semantic segmentation on ADE20K
+# (58.4 mIoU). Used as primary; Mask2Former is the next-best fallback.
+ONEFORMER_MODEL = "shi-labs/oneformer_ade20k_dinat_large"
+
+# Mask2Former swin-large — 56.1 mIoU on ADE20K. Fallback if OneFormer
+# can't be loaded.
 MASK2FORMER_MODEL = "facebook/mask2former-swin-large-ade-semantic"
 
 # GroundingDINO — zero-shot object detection via text prompts

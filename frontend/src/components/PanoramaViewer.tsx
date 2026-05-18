@@ -335,49 +335,87 @@ function paintSurface(
     let outG = baseG + (oG - baseG) * specStrength;
     let outB = baseB + (oB - baseB) * specStrength;
 
-    // ── Synthetic Phong specular from extracted directional lights ──────────
-    // Only meaningful for glossy/satin surfaces; matte doesn't reflect.
-    // This adds proper "highlight follows the geometry" behavior on top of
-    // the image-derived specular, which only catches highlights already
-    // visible in the photo.
-    if (roughness < 0.7 && lights.length > 0) {
-      // View direction from surface to camera = -ray
+    // ── Image-based PBR for glossy/satin surfaces ───────────────────────────
+    // Two contributions on top of the image-derived diffuse:
+    //
+    //  (a) HDRI mirror reflection — sample the panorama at the reflection
+    //      direction, multiplied by a Fresnel-ish factor. Gives a real
+    //      mirror-of-the-room look on polished marble.
+    //
+    //  (b) Phong specular highlights from extracted directional lights —
+    //      adds the bright pin-points where bulbs / windows hit a glossy
+    //      surface, even if those exact bright pixels aren't visible in
+    //      the original photo from this exact viewpoint.
+    if (roughness < 0.7) {
+      // View / ray
       const theta = ((px + 0.5) / COMP_W) * 2 * Math.PI;
       const phi   = ((py + 0.5) / COMP_H) * Math.PI;
       const sp = Math.sin(phi);
-      const vx = -sp * Math.sin(theta);
-      const vy = -Math.cos(phi);
-      const vz = -sp * Math.cos(theta);
+      const ix = sp * Math.sin(theta);   // incident ray (camera→surface)
+      const iy = Math.cos(phi);
+      const iz = sp * Math.cos(theta);
+      const vx = -ix, vy = -iy, vz = -iz;  // view (surface→camera)
 
-      // Phong exponent. Glossy → sharp; satin → broad.
-      const exp =
-        roughness < 0.25 ? 220 :
-        roughness < 0.45 ? 80  :
-        roughness < 0.65 ? 28  : 10;
-      const weight =
-        roughness < 0.25 ? 110 :
-        roughness < 0.45 ? 70  :
-        roughness < 0.65 ? 38  : 16;
+      // (a) Mirror reflection: R = I - 2(N·I)N, sample pano at R.
+      const ni = ix * normal[0] + iy * normal[1] + iz * normal[2];
+      const rx = ix - 2 * ni * normal[0];
+      const ry = iy - 2 * ni * normal[1];
+      const rz = iz - 2 * ni * normal[2];
+      // Convert R back to equirect pixel coords.
+      const rPhi = Math.acos(Math.max(-1, Math.min(1, ry)));
+      let rTheta = Math.atan2(rx, rz);
+      if (rTheta < 0) rTheta += 2 * Math.PI;
+      const rPx = Math.min(COMP_W - 1, Math.floor((rTheta / (2 * Math.PI)) * COMP_W));
+      const rPy = Math.min(COMP_H - 1, Math.floor((rPhi / Math.PI) * COMP_H));
+      const rIdx = (rPy * COMP_W + rPx) * 4;
+      const envR = panoramaData[rIdx];
+      const envG = panoramaData[rIdx + 1];
+      const envB = panoramaData[rIdx + 2];
 
-      let specR = 0, specG = 0, specB = 0;
-      for (let li = 0; li < lights.length; li++) {
-        const L = lights[li];
-        // Half-vector H = normalize(L + V).
-        const hx = L.dir[0] + vx;
-        const hy = L.dir[1] + vy;
-        const hz = L.dir[2] + vz;
-        const hl = Math.sqrt(hx * hx + hy * hy + hz * hz);
-        if (hl < 1e-6) continue;
-        const nh = (hx * normal[0] + hy * normal[1] + hz * normal[2]) / hl;
-        if (nh <= 0) continue;
-        const s = Math.pow(nh, exp) * L.intensity * weight;
-        specR += s * L.color[0];
-        specG += s * L.color[1];
-        specB += s * L.color[2];
+      // Fresnel-ish: stronger at grazing angles. cosTheta = N·V.
+      const ndv = Math.max(0, normal[0] * vx + normal[1] * vy + normal[2] * vz);
+      const fresnel = 0.04 + (1 - 0.04) * Math.pow(1 - ndv, 5);
+      // Mirror weight: roughness 0 → ~0.55 reflection; roughness 0.7 → 0
+      const mirrorBase =
+        roughness < 0.10 ? 0.55 :
+        roughness < 0.25 ? 0.42 :
+        roughness < 0.45 ? 0.22 :
+        roughness < 0.65 ? 0.10 : 0.0;
+      const mirror = mirrorBase * fresnel;
+      outR = outR * (1 - mirror) + envR * mirror;
+      outG = outG * (1 - mirror) + envG * mirror;
+      outB = outB * (1 - mirror) + envB * mirror;
+
+      // (b) Phong sparkles from extracted lights.
+      if (lights.length > 0) {
+        const exp =
+          roughness < 0.25 ? 220 :
+          roughness < 0.45 ? 80  :
+          roughness < 0.65 ? 28  : 10;
+        const weight =
+          roughness < 0.25 ? 110 :
+          roughness < 0.45 ? 70  :
+          roughness < 0.65 ? 38  : 16;
+
+        let specR = 0, specG = 0, specB = 0;
+        for (let li = 0; li < lights.length; li++) {
+          const L = lights[li];
+          const hx = L.dir[0] + vx;
+          const hy = L.dir[1] + vy;
+          const hz = L.dir[2] + vz;
+          const hl = Math.sqrt(hx * hx + hy * hy + hz * hz);
+          if (hl < 1e-6) continue;
+          const nh = (hx * normal[0] + hy * normal[1] + hz * normal[2]) / hl;
+          if (nh <= 0) continue;
+          const s = Math.pow(nh, exp) * L.intensity * weight;
+          specR += s * L.color[0];
+          specG += s * L.color[1];
+          specB += s * L.color[2];
+        }
+        outR += specR;
+        outG += specG;
+        outB += specB;
       }
-      outR += specR;
-      outG += specG;
-      outB += specB;
     }
 
     outputData[origIdx]     = outR < 0 ? 0 : outR > 255 ? 255 : outR;
