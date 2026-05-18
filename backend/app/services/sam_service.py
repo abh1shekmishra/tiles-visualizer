@@ -93,6 +93,61 @@ class SAMService:
 
         return mask, score, bbox
 
+    def refine_with_clicks(
+        self,
+        image: np.ndarray,
+        current_mask: np.ndarray | None,
+        positive_points: list[list[float]],
+        negative_points: list[list[float]],
+    ) -> np.ndarray:
+        """Refine a coarse binary mask using positive/negative point prompts.
+
+        Uses SAM2 with point prompts. If `current_mask` is provided, its
+        bounding box anchors the prediction so SAM2 focuses on the right
+        region of the image.
+
+        Returns an HW bool array (the refined mask).
+        """
+        if self._predictor is None:
+            self.load_model()
+        if self._predictor is None:
+            # SAM2 unavailable — fall back to no-op (return current_mask)
+            if current_mask is not None:
+                return current_mask.astype(bool)
+            h, w = image.shape[:2]
+            return np.zeros((h, w), dtype=bool)
+
+        pts: list[list[float]] = []
+        lbls: list[int] = []
+        for p in positive_points:
+            pts.append([float(p[0]), float(p[1])]); lbls.append(1)
+        for p in negative_points:
+            pts.append([float(p[0]), float(p[1])]); lbls.append(0)
+
+        box = None
+        if current_mask is not None and current_mask.any():
+            ys, xs = np.where(current_mask > 0)
+            if len(xs):
+                box = np.array(
+                    [xs.min(), ys.min(), xs.max(), ys.max()],
+                    dtype=np.float32,
+                )
+
+        kwargs: dict = {"multimask_output": False}
+        if pts:
+            kwargs["point_coords"] = np.array(pts, dtype=np.float32)
+            kwargs["point_labels"] = np.array(lbls, dtype=np.int32)
+        if box is not None:
+            kwargs["box"] = box
+
+        with torch.inference_mode():
+            self._predictor.set_image(image)
+            masks, scores, _ = self._predictor.predict(**kwargs)
+
+        # Pick highest-scoring mask
+        best = int(np.argmax(scores))
+        return masks[best].astype(bool)
+
     def _mock_predict(
         self,
         image: np.ndarray,

@@ -38,6 +38,12 @@ export default function Room2DViewer({ room, onBack }: Props) {
   const [selectedMaterial, setSelectedMaterial] = useState<MaterialInfo | null>(null);
   const [loading, setLoading] = useState(false);
 
+  // Interactive SAM2 click-refinement state.
+  const [refineMode, setRefineMode] = useState(false);
+  const [posClicks, setPosClicks] = useState<[number, number][]>([]);
+  const [negClicks, setNegClicks] = useState<[number, number][]>([]);
+  const [refining, setRefining] = useState(false);
+
   // Runtime data refs (avoid re-renders for large pixel data)
   const roomImgRef   = useRef<HTMLImageElement | null>(null);
   const maskDataRef  = useRef<Map<string, ImageData>>(new Map());
@@ -184,9 +190,26 @@ export default function Room2DViewer({ room, onBack }: Props) {
       const [cr, cg, cb] = surfaceColor(surface.name);
       outlineMask(ctx, maskData, W, H, cr, cg, cb);
     }
-  }, [version, loading, selectedSurface, tileSettings, room.surfaces]);
 
-  // ── Canvas click → detect which surface was clicked ──────────────────────
+    // 4. Refine-mode click markers
+    if (refineMode) {
+      const r = Math.max(6, Math.round(W / 180));
+      for (const [x, y] of posClicks) {
+        ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(34, 197, 94, 0.85)';
+        ctx.fill();
+        ctx.strokeStyle = 'white'; ctx.lineWidth = Math.max(1, r / 3); ctx.stroke();
+      }
+      for (const [x, y] of negClicks) {
+        ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(239, 68, 68, 0.85)';
+        ctx.fill();
+        ctx.strokeStyle = 'white'; ctx.lineWidth = Math.max(1, r / 3); ctx.stroke();
+      }
+    }
+  }, [version, loading, selectedSurface, tileSettings, room.surfaces, refineMode, posClicks, negClicks]);
+
+  // ── Canvas click → detect which surface was clicked (or place refine point) ─
   const handleCanvasClick = useCallback((e: React.MouseEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
     const img = roomImgRef.current;
@@ -198,6 +221,17 @@ export default function Room2DViewer({ room, onBack }: Props) {
     const px = Math.round((e.clientX - rect.left) * scaleX);
     const py = Math.round((e.clientY - rect.top)  * scaleY);
 
+    // Refine mode: collect positive (left-click) or negative (shift / right-click) points
+    if (refineMode && selectedSurface) {
+      const isNeg = e.shiftKey || e.button === 2 || (e as any).ctrlKey;
+      if (isNeg) {
+        setNegClicks(prev => [...prev, [px, py]]);
+      } else {
+        setPosClicks(prev => [...prev, [px, py]]);
+      }
+      return;
+    }
+
     for (const surface of room.surfaces) {
       const maskData = maskDataRef.current.get(surface.name);
       if (!maskData) continue;
@@ -208,7 +242,85 @@ export default function Room2DViewer({ room, onBack }: Props) {
       }
     }
     setSelectedSurface(null);
-  }, [room.surfaces]);
+  }, [room.surfaces, refineMode, selectedSurface]);
+
+  // Right-click suppression while refining (so it doesn't open browser menu)
+  const handleContextMenu = useCallback((e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (refineMode) {
+      e.preventDefault();
+      handleCanvasClick(e);
+    }
+  }, [refineMode, handleCanvasClick]);
+
+  // ── Refine mask via SAM2 click prompts ───────────────────────────────────
+  const applyRefinement = useCallback(async () => {
+    if (!selectedSurface) return;
+    if (posClicks.length === 0 && negClicks.length === 0) return;
+    setRefining(true);
+    try {
+      const res = await fetch('/api/segments/refine', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          room_id: room.id,
+          surface_name: selectedSurface,
+          positive_points: posClicks,
+          negative_points: negClicks,
+        }),
+      });
+      if (!res.ok) throw new Error(`refine failed: ${res.status}`);
+      const data = await res.json();
+
+      // Reload just this surface's mask data (cache-busted URL).
+      const newImg = await loadImage(data.mask_url);
+      const img = roomImgRef.current!;
+      const c = document.createElement('canvas');
+      c.width = img.naturalWidth; c.height = img.naturalHeight;
+      const ctx = c.getContext('2d')!;
+      ctx.drawImage(newImg, 0, 0, img.naturalWidth, img.naturalHeight);
+      const newData = ctx.getImageData(0, 0, img.naturalWidth, img.naturalHeight);
+      maskDataRef.current.set(selectedSurface, newData);
+
+      // Re-arbitrate against the other surfaces (the refined surface may
+      // now overlap with neighbors at different pixels).
+      const W = img.naturalWidth, H = img.naturalHeight;
+      const datas = room.surfaces.map(s => maskDataRef.current.get(s.name)!.data);
+      for (let i = 0; i < W * H * 4; i += 4) {
+        let maxA = 0, winner = -1;
+        for (let s = 0; s < datas.length; s++) {
+          const a = datas[s][i];
+          if (a > maxA) { maxA = a; winner = s; }
+        }
+        for (let s = 0; s < datas.length; s++) {
+          if (s !== winner) datas[s][i] = 0;
+        }
+      }
+      // Re-compute AO for the changed surface.
+      aoMapsRef.current.set(
+        selectedSurface,
+        computeAOMap(maskDataRef.current.get(selectedSurface)!.data, W, H, AO_RADIUS),
+      );
+
+      setPosClicks([]);
+      setNegClicks([]);
+      bump();
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setRefining(false);
+    }
+  }, [selectedSurface, posClicks, negClicks, room.id, room.surfaces, bump]);
+
+  const clearClicks = useCallback(() => {
+    setPosClicks([]);
+    setNegClicks([]);
+  }, []);
+
+  const toggleRefineMode = useCallback(() => {
+    setRefineMode(m => !m);
+    setPosClicks([]);
+    setNegClicks([]);
+  }, []);
 
   // ── Material selected ─────────────────────────────────────────────────────
   const handleMaterialSelect = useCallback(async (mat: MaterialInfo) => {
@@ -281,11 +393,63 @@ export default function Room2DViewer({ room, onBack }: Props) {
               Loading room…
             </div>
           ) : (
-            <canvas
-              ref={canvasRef}
-              onClick={handleCanvasClick}
-              className="max-w-full max-h-full object-contain rounded-xl cursor-crosshair shadow-2xl"
-            />
+            <div className="relative max-w-full max-h-full">
+              <canvas
+                ref={canvasRef}
+                onClick={handleCanvasClick}
+                onContextMenu={handleContextMenu}
+                className="max-w-full max-h-full object-contain rounded-xl cursor-crosshair shadow-2xl"
+              />
+              {/* Refine-mode floating control panel */}
+              {selectedSurface && (
+                <div className="absolute top-3 right-3 flex flex-col gap-1.5 z-10">
+                  <button
+                    onClick={toggleRefineMode}
+                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border backdrop-blur-md transition-all ${
+                      refineMode
+                        ? 'border-blue-400 bg-blue-500/30 text-blue-100'
+                        : 'border-zinc-600/60 bg-zinc-900/70 text-zinc-300 hover:border-zinc-500 hover:text-zinc-100'
+                    }`}
+                    disabled={refining}
+                  >
+                    {refineMode ? '✕ Exit refine' : '✎ Refine mask'}
+                  </button>
+                  {refineMode && (
+                    <div className="bg-zinc-900/85 backdrop-blur-md border border-zinc-600/60 rounded-lg px-3 py-2.5 text-xs text-zinc-200 space-y-2 w-56">
+                      <div className="text-[10px] text-zinc-400 leading-snug">
+                        Click = add to mask
+                        <br />
+                        Shift+click / right-click = remove
+                      </div>
+                      <div className="flex gap-3 text-[11px]">
+                        <span className="flex items-center gap-1">
+                          <span className="w-2 h-2 rounded-full bg-green-500"/>{posClicks.length}
+                        </span>
+                        <span className="flex items-center gap-1">
+                          <span className="w-2 h-2 rounded-full bg-red-500"/>{negClicks.length}
+                        </span>
+                      </div>
+                      <div className="flex gap-1.5">
+                        <button
+                          onClick={applyRefinement}
+                          disabled={refining || (posClicks.length === 0 && negClicks.length === 0)}
+                          className="flex-1 px-2.5 py-1.5 rounded-md text-[11px] font-medium bg-blue-500 hover:bg-blue-400 text-white disabled:bg-zinc-700 disabled:text-zinc-500 disabled:cursor-not-allowed"
+                        >
+                          {refining ? 'Working…' : 'Apply'}
+                        </button>
+                        <button
+                          onClick={clearClicks}
+                          disabled={refining || (posClicks.length === 0 && negClicks.length === 0)}
+                          className="px-2.5 py-1.5 rounded-md text-[11px] bg-zinc-700 hover:bg-zinc-600 text-zinc-200 disabled:opacity-50"
+                        >
+                          Clear
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
           )}
         </div>
       )}

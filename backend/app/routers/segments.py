@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import time
 import uuid
 
 import cv2
@@ -9,6 +10,7 @@ import numpy as np
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse, JSONResponse
 from PIL import Image
+from pydantic import BaseModel, Field
 
 from app.config import ROOMS_DIR
 from app.models.schemas import SegmentRequest, SegmentResponse, LightmapRequest
@@ -16,6 +18,76 @@ from app.services.sam_service import sam_service
 from app.services.lighting import extract_lightmap, extract_specular_map, extract_light_color
 
 router = APIRouter()
+
+
+# ── Interactive click-refinement ────────────────────────────────────────────
+
+class RefineRequest(BaseModel):
+    room_id: str = Field(..., description="Room id, e.g. 'room_1'")
+    surface_name: str = Field(..., description="'floor' / 'wall' / 'ceiling'")
+    positive_points: list[list[float]] = Field(
+        default_factory=list,
+        description="[[x, y], ...] image-pixel coords of pixels that ARE on this surface",
+    )
+    negative_points: list[list[float]] = Field(
+        default_factory=list,
+        description="[[x, y], ...] image-pixel coords of pixels that ARE NOT on this surface",
+    )
+    apply_matting: bool = True
+
+
+class RefineResponse(BaseModel):
+    mask_url: str
+    width: int
+    height: int
+
+
+@router.post("/refine", response_model=RefineResponse)
+async def refine_with_clicks(req: RefineRequest):
+    """Interactively refine an existing surface mask with point clicks.
+
+    The user clicks (+) on pixels that belong to the surface and (-) on
+    pixels that don't; SAM2 produces a new mask using the existing mask's
+    bounding box as anchor. ViTMatte is then applied for a clean alpha
+    boundary. The on-disk mask is overwritten and a cache-busted URL is
+    returned for the frontend to reload.
+    """
+    if not (req.positive_points or req.negative_points):
+        raise HTTPException(400, "Provide at least one positive or negative point")
+
+    image = _load_room_image(req.room_id)
+    H, W = image.shape[:2]
+
+    mask_path = ROOMS_DIR / f"{req.room_id}_mask_{req.surface_name}.png"
+    if mask_path.exists():
+        current = np.array(Image.open(mask_path).convert("L"))
+        current_binary = current > 128
+    else:
+        current_binary = None
+
+    new_mask = sam_service.refine_with_clicks(
+        image, current_binary, req.positive_points, req.negative_points,
+    )
+
+    out_uint8 = (new_mask.astype(np.uint8) * 255)
+
+    if req.apply_matting:
+        try:
+            from app.services.matting_service import compute_alpha_matte
+            alpha = compute_alpha_matte(image, out_uint8)
+            if alpha is not None:
+                out_uint8 = alpha
+        except Exception as exc:
+            print(f"[refine] matting skipped: {exc}")
+
+    Image.fromarray(out_uint8, mode="L").save(mask_path, optimize=True)
+
+    # Cache-bust query so the frontend's <img> reloads.
+    return RefineResponse(
+        mask_url=f"/static/rooms/{mask_path.name}?t={int(time.time())}",
+        width=W,
+        height=H,
+    )
 
 # In-memory mask store (POC only — no persistence needed)
 _mask_store: dict[str, np.ndarray] = {}
