@@ -35,7 +35,7 @@ export interface TileSettings {
   groutWidthMm: number;
   groutColor: string;
   rotation: number;
-  layout: 'grid' | 'brick' | 'herringbone';
+  layout: 'grid' | 'brick' | 'herringbone' | 'basketweave';
 }
 
 export interface CostEstimate {

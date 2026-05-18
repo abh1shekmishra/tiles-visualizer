@@ -121,13 +121,23 @@ def segment_surfaces(
     with _torch.no_grad():
         outputs = _dino_model(**inputs)
 
-    results = _dino_processor.post_process_grounded_object_detection(
-        outputs,
-        inputs["input_ids"],
-        box_threshold=box_threshold,
-        text_threshold=text_threshold,
-        target_sizes=[(H, W)],
-    )[0]
+    # Newer transformers (>=4.45) renamed `box_threshold` → `threshold`.
+    try:
+        results = _dino_processor.post_process_grounded_object_detection(
+            outputs,
+            inputs["input_ids"],
+            threshold=box_threshold,
+            text_threshold=text_threshold,
+            target_sizes=[(H, W)],
+        )[0]
+    except TypeError:
+        results = _dino_processor.post_process_grounded_object_detection(
+            outputs,
+            inputs["input_ids"],
+            box_threshold=box_threshold,
+            text_threshold=text_threshold,
+            target_sizes=[(H, W)],
+        )[0]
 
     # Group detected boxes by surface name
     boxes_by_surface: dict[str, list[list[float]]] = {s: [] for s in surfaces}
@@ -170,26 +180,32 @@ def segment_surfaces_with_fallback(
     surfaces: list[str] | None = None,
 ) -> dict[str, np.ndarray]:
     """
-    Try Grounded-SAM2 first; fall back to Mask2Former if unavailable.
-    Always returns a result.
+    Try Grounded-SAM2 first; fall back to Mask2Former for any surface
+    Grounded-SAM2 didn't detect (low-confidence scenes like cluttered
+    kitchens often only return a subset). Always returns the union.
     """
+    requested = surfaces or ["floor", "wall", "ceiling"]
+    result: dict[str, np.ndarray] = {}
+
     if is_available():
         try:
-            return segment_surfaces(image_rgb, surfaces)
+            result = segment_surfaces(image_rgb, requested)
         except Exception as exc:
-            logger.warning("Grounded-SAM2 failed (%s) — falling back to Mask2Former.", exc)
+            logger.warning("Grounded-SAM2 failed (%s) — falling back to Mask2Former for all surfaces.", exc)
 
-    # Fallback: Mask2Former / SegFormer
-    from app.services import semantic_service as sem
-    semantic_ids = sem._infer(
-        Image.fromarray(image_rgb), image_rgb.shape[:2]
-    )
-    result: dict[str, np.ndarray] = {}
-    for surface in (surfaces or ["floor", "wall", "ceiling"]):
-        try:
-            mask = sem.surface_class_mask(semantic_ids, surface).astype(np.uint8) * 255
-            if mask.any():
-                result[surface] = mask
-        except ValueError:
-            pass
+    missing = [s for s in requested if s not in result]
+    if missing:
+        logger.info("Mask2Former fallback for missing surfaces: %s", missing)
+        from app.services import semantic_service as sem
+        semantic_ids = sem._infer(
+            Image.fromarray(image_rgb), image_rgb.shape[:2]
+        )
+        for surface in missing:
+            try:
+                mask = sem.surface_class_mask(semantic_ids, surface).astype(np.uint8) * 255
+                if mask.any():
+                    result[surface] = mask
+            except ValueError:
+                pass
+
     return result

@@ -9,8 +9,17 @@ __pycache__/
 *.pyd
 .Python
 
-# HorizonNet checkpoint (312MB — download separately, see HANDOFF.md)
+# Model checkpoints — too large for git (download via predetect scripts)
 backend/ckpt/*.pth
+backend/ckpt/*.pkl
+backend/ckpt/*.ckpt
+backend/ckpt/*.safetensors
+
+# Vendored SAM2 source — re-cloned from GitHub during setup (~117MB)
+backend/vendor/sam2_src/
+
+# Cached pip wheels downloaded during setup (torch is ~2.3GB)
+.wheels/
 
 # HuggingFace model cache
 .cache/
@@ -29,6 +38,7 @@ Thumbs.db
 # IDE
 .vscode/settings.json
 .idea/
+.claude/settings.local.json
 
 # Logs
 *.log
@@ -37,3 +47,4 @@ uvicorn.log
 # Environment files
 .env
 .env.local
+</content>

@@ -3,6 +3,11 @@ import { Canvas } from '@react-three/fiber';
 import { OrbitControls } from '@react-three/drei';
 import * as THREE from 'three';
 import type { TileSettings } from '../types';
+import { buildTileAtlas, type TileAtlas } from '../lib/tilePatterns';
+import { computeAOMap, aoFactor } from '../lib/ao';
+import { extractDirectionalLights, surfaceNormal, type DirLight } from '../lib/panoLights';
+
+const AO_RADIUS = 16;
 
 export type SurfaceName = string;
 
@@ -44,26 +49,7 @@ interface UVPoint {
   sv: number;
 }
 
-// --- Extended tile pattern with metadata needed for advanced shading ---
-interface TilePatternResult {
-  data: Uint8ClampedArray;
-  width: number;
-  height: number;
-  tileWidthMeters: number;
-  tileHeightMeters: number;
-  /** Grout color as [R, G, B] for grout-pixel detection */
-  groutRGB: [number, number, number];
-  /** Actual drawn tile width in pattern pixels (cell - grout border) */
-  drawW: number;
-  /** Actual drawn tile height in pattern pixels */
-  drawH: number;
-  /** Full cell width in pattern pixels (tile + one grout strip) */
-  cellW: number;
-  /** Full cell height in pattern pixels */
-  cellH: number;
-  /** PBR roughness 0=mirror 1=fully diffuse — drives specular + shade range */
-  roughness: number;
-}
+// Roughness is passed alongside the atlas — the atlas only carries pixels.
 
 function dirFromEquirect(px: number, py: number): [number, number, number] {
   const theta = (px / COMP_W) * 2 * Math.PI;
@@ -170,61 +156,7 @@ function buildUVMap(maskData: Uint8ClampedArray, name: SurfaceName, layout: Room
   return buildUVMapLegacy(maskData, name);
 }
 
-// --- Parse #RRGGBB / #RGB CSS hex to [R, G, B] ---
-function parseHexColor(hex: string): [number, number, number] {
-  const h = hex.replace('#', '');
-  if (h.length === 6) return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
-  if (h.length === 3) return [parseInt(h[0] + h[0], 16), parseInt(h[1] + h[1], 16), parseInt(h[2] + h[2], 16)];
-  return [136, 136, 136];
-}
-
-// --- Tile pattern builder (now returns extended metadata) ---
-function buildTilePattern(tileImage: HTMLImageElement, settings: TileSettings, roughness = 0.5): TilePatternResult {
-  const tilePixels = 256;
-  const aspect = settings.heightMm / settings.widthMm;
-  const cellW = tilePixels;
-  const cellH = Math.round(tilePixels * aspect);
-  const groutPx = Math.max(1, Math.round((settings.groutWidthMm / settings.widthMm) * tilePixels));
-  const drawW = cellW - groutPx;
-  const drawH = cellH - groutPx;
-
-  const isBrick = settings.layout === 'brick';
-  const patternW = isBrick ? cellW * 2 : cellW;
-  const patternH = isBrick ? cellH * 2 : cellH;
-
-  const canvas = document.createElement('canvas');
-  canvas.width = patternW;
-  canvas.height = patternH;
-  const ctx = canvas.getContext('2d')!;
-
-  ctx.fillStyle = settings.groutColor;
-  ctx.fillRect(0, 0, patternW, patternH);
-
-  if (isBrick) {
-    ctx.drawImage(tileImage, 0, 0, drawW, drawH);
-    ctx.drawImage(tileImage, cellW, 0, drawW, drawH);
-    const offset = Math.round(cellW / 2);
-    ctx.drawImage(tileImage, offset, cellH, drawW, drawH);
-    ctx.drawImage(tileImage, offset - patternW, cellH, drawW, drawH);
-    ctx.drawImage(tileImage, offset + patternW, cellH, drawW, drawH);
-  } else {
-    ctx.drawImage(tileImage, 0, 0, drawW, drawH);
-  }
-
-  return {
-    data: ctx.getImageData(0, 0, patternW, patternH).data,
-    width: patternW,
-    height: patternH,
-    tileWidthMeters: settings.widthMm / 1000,
-    tileHeightMeters: settings.heightMm / 1000,
-    groutRGB: parseHexColor(settings.groutColor),
-    drawW,
-    drawH,
-    cellW,
-    cellH,
-    roughness,
-  };
-}
+// Tile pattern building lives in ../lib/tilePatterns (shared with Room2DViewer).
 
 // ---------------------------------------------------------------------------
 // paintSurface — PBR-aware rendering engine
@@ -258,11 +190,13 @@ function paintSurface(
   outputData: Uint8ClampedArray,
   panoramaData: Uint8ClampedArray,
   uvMap: UVPoint[],
-  tilePattern: TilePatternResult,
+  tilePattern: TileAtlas,
+  roughness: number,
+  aoMap: Uint8Array | null,
+  lights: DirLight[],
+  normal: [number, number, number],
 ): void {
   if (uvMap.length === 0) return;
-
-  const roughness = tilePattern.roughness;
 
   // ── PBR parameter tables driven by roughness ──────────────────────────────
   const shadeLo   = roughness < 0.25 ? 0.08  : roughness < 0.65 ? 0.15  : 0.28;
@@ -312,7 +246,7 @@ function paintSurface(
 
   const {
     data: pat, width: pW, height: pH,
-    tileWidthMeters: twM, tileHeightMeters: thM,
+    tileWidthM: twM, tileHeightM: thM,
     groutRGB: [gR, gG, gB],
     drawW, drawH, cellW, cellH,
   } = tilePattern;
@@ -382,8 +316,16 @@ function paintSurface(
     // ── Grout ────────────────────────────────────────────────────────────────
     const groutMul = isGrout ? groutDark : 1.0;
 
+    // ── Corner AO ────────────────────────────────────────────────────────────
+    // Darken tile pixels near the surface boundary (where floor meets wall,
+    // wall meets ceiling, etc.) — a "contact shadow" that grounds the tiles.
+    // Skip for glossy tiles where AO reads as smudge.
+    const aoF = aoMap && roughness > 0.2
+      ? aoFactor(aoMap, py * COMP_W + px, AO_RADIUS, roughness > 0.65 ? 0.55 : 0.72)
+      : 1.0;
+
     // ── Combine ──────────────────────────────────────────────────────────────
-    const baseMul = shade * micro * bevelFactor * groutMul * directional;
+    const baseMul = shade * micro * bevelFactor * groutMul * directional * aoF;
     const baseR = tR * baseMul * (1 - castInfluence + castInfluence * castR);
     const baseG = tG * baseMul * (1 - castInfluence + castInfluence * castG);
     const baseB = tB * baseMul * (1 - castInfluence + castInfluence * castB);
@@ -392,6 +334,51 @@ function paintSurface(
     let outR = baseR + (oR - baseR) * specStrength;
     let outG = baseG + (oG - baseG) * specStrength;
     let outB = baseB + (oB - baseB) * specStrength;
+
+    // ── Synthetic Phong specular from extracted directional lights ──────────
+    // Only meaningful for glossy/satin surfaces; matte doesn't reflect.
+    // This adds proper "highlight follows the geometry" behavior on top of
+    // the image-derived specular, which only catches highlights already
+    // visible in the photo.
+    if (roughness < 0.7 && lights.length > 0) {
+      // View direction from surface to camera = -ray
+      const theta = ((px + 0.5) / COMP_W) * 2 * Math.PI;
+      const phi   = ((py + 0.5) / COMP_H) * Math.PI;
+      const sp = Math.sin(phi);
+      const vx = -sp * Math.sin(theta);
+      const vy = -Math.cos(phi);
+      const vz = -sp * Math.cos(theta);
+
+      // Phong exponent. Glossy → sharp; satin → broad.
+      const exp =
+        roughness < 0.25 ? 220 :
+        roughness < 0.45 ? 80  :
+        roughness < 0.65 ? 28  : 10;
+      const weight =
+        roughness < 0.25 ? 110 :
+        roughness < 0.45 ? 70  :
+        roughness < 0.65 ? 38  : 16;
+
+      let specR = 0, specG = 0, specB = 0;
+      for (let li = 0; li < lights.length; li++) {
+        const L = lights[li];
+        // Half-vector H = normalize(L + V).
+        const hx = L.dir[0] + vx;
+        const hy = L.dir[1] + vy;
+        const hz = L.dir[2] + vz;
+        const hl = Math.sqrt(hx * hx + hy * hy + hz * hz);
+        if (hl < 1e-6) continue;
+        const nh = (hx * normal[0] + hy * normal[1] + hz * normal[2]) / hl;
+        if (nh <= 0) continue;
+        const s = Math.pow(nh, exp) * L.intensity * weight;
+        specR += s * L.color[0];
+        specG += s * L.color[1];
+        specB += s * L.color[2];
+      }
+      outR += specR;
+      outG += specG;
+      outB += specB;
+    }
 
     outputData[origIdx]     = outR < 0 ? 0 : outR > 255 ? 255 : outR;
     outputData[origIdx + 1] = outG < 0 ? 0 : outG > 255 ? 255 : outG;
@@ -412,6 +399,8 @@ function usePanoComposite(
 ): { texture: THREE.CanvasTexture | null; loading: boolean; compositeCanvas: HTMLCanvasElement | null } {
   const panoramaDataRef = useRef<ImageData | null>(null);
   const uvMapsRef = useRef<Map<SurfaceName, UVPoint[]>>(new Map());
+  const aoMapsRef = useRef<Map<SurfaceName, Uint8Array>>(new Map());
+  const lightsRef = useRef<DirLight[]>([]);
   const loadedMaskKeysRef = useRef<Set<string>>(new Set());
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const textureRef = useRef<THREE.CanvasTexture | null>(null);
@@ -431,6 +420,11 @@ function usePanoComposite(
       const ctx = canvas.getContext('2d')!;
       ctx.drawImage(image, 0, 0, COMP_W, COMP_H);
       panoramaDataRef.current = ctx.getImageData(0, 0, COMP_W, COMP_H);
+      // Extract scene lights once per panorama so paintSurface can render
+      // proper directional specular reflections.
+      lightsRef.current = extractDirectionalLights(
+        panoramaDataRef.current.data, COMP_W, COMP_H, 5,
+      );
       if (!canvasRef.current) {
         const out = document.createElement('canvas');
         out.width = COMP_W; out.height = COMP_H;
@@ -441,10 +435,11 @@ function usePanoComposite(
     image.src = panoramaUrl;
   }, [panoramaUrl, bumpVersion]);
 
-  // Load surface masks and build UV maps
+  // Load surface masks and build UV maps + AO maps
   useEffect(() => {
     loadedMaskKeysRef.current.clear();
     uvMapsRef.current.clear();
+    aoMapsRef.current.clear();
 
     surfaces.forEach((surface) => {
       const key = `${surface.name}:${surface.maskUrl}`;
@@ -460,6 +455,7 @@ function usePanoComposite(
         ctx.drawImage(img, 0, 0, COMP_W, COMP_H);
         const maskImage = ctx.getImageData(0, 0, COMP_W, COMP_H);
         uvMapsRef.current.set(surface.name, buildUVMap(maskImage.data, surface.name, layout));
+        aoMapsRef.current.set(surface.name, computeAOMap(maskImage.data, COMP_W, COMP_H, AO_RADIUS));
         bumpVersion();
       };
       img.src = surface.maskUrl;
@@ -480,8 +476,14 @@ function usePanoComposite(
       const uvMap = uvMapsRef.current.get(surface.name);
       if (!tileImage || !uvMap) return;
 
-      const tilePattern = buildTilePattern(tileImage, tileSettings, surface.roughness ?? 0.5);
-      paintSurface(outputPixels, panoramaData.data, uvMap, tilePattern);
+      const tilePattern = buildTileAtlas(tileImage, tileSettings);
+      const aoMap = aoMapsRef.current.get(surface.name) ?? null;
+      const normal = surfaceNormal(surface.name, layout?.floorPolygon ?? null);
+      paintSurface(
+        outputPixels, panoramaData.data, uvMap, tilePattern,
+        surface.roughness ?? 0.5, aoMap,
+        lightsRef.current, normal,
+      );
     });
 
     const ctx = outputCanvas.getContext('2d')!;

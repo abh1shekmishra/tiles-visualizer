@@ -21,7 +21,8 @@
           "label": "Ceiling",
           "mask_url": "/static/rooms/room_1_mask_ceiling.png"
         }
-      ]
+      ],
+      "depth_url": "/static/rooms/room_1_depth.png"
     },
     {
       "id": "room_2",
@@ -44,7 +45,8 @@
           "label": "Ceiling",
           "mask_url": "/static/rooms/room_2_mask_ceiling.png"
         }
-      ]
+      ],
+      "depth_url": "/static/rooms/room_2_depth.png"
     },
     {
       "id": "room_3",
@@ -67,7 +69,8 @@
           "label": "Ceiling",
           "mask_url": "/static/rooms/room_3_mask_ceiling.png"
         }
-      ]
+      ],
+      "depth_url": "/static/rooms/room_3_depth.png"
     },
     {
       "id": "room_4",
@@ -90,7 +93,8 @@
           "label": "Ceiling",
           "mask_url": "/static/rooms/room_4_mask_ceiling.png"
         }
-      ]
+      ],
+      "depth_url": "/static/rooms/room_4_depth.png"
     },
     {
       "id": "room_5",
@@ -108,7 +112,8 @@
           "label": "Wall",
           "mask_url": "/static/rooms/room_5_mask_wall.png"
         }
-      ]
+      ],
+      "depth_url": "/static/rooms/room_5_depth.png"
     }
   ]
 }

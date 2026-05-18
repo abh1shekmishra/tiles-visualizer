@@ -6,48 +6,10 @@ import { DEFAULT_TILE_SETTINGS } from '../types';
 import ViewerLayout from './ViewerLayout';
 import CompareView from './CompareView';
 import type { SurfaceEntry } from './SurfacePanel';
+import { buildTileAtlas } from '../lib/tilePatterns';
+import { computeAOMap, aoFactor } from '../lib/ao';
 
-// ── Tile pattern (same logic as PanoramaViewer) ─────────────────────────────
-
-function parseHexColor(hex: string): [number, number, number] {
-  const h = hex.replace('#', '');
-  if (h.length === 6) return [parseInt(h.slice(0,2),16), parseInt(h.slice(2,4),16), parseInt(h.slice(4,6),16)];
-  return [128, 128, 128];
-}
-
-interface TilePattern {
-  data: Uint8ClampedArray; width: number; height: number;
-  groutRGB: [number,number,number];
-  cellW: number; cellH: number; drawW: number; drawH: number;
-}
-
-function buildTilePattern(tileImg: HTMLImageElement, settings: TileSettings): TilePattern {
-  const tilePixels = 256;
-  const aspect = settings.heightMm / settings.widthMm;
-  const cellW = tilePixels;
-  const cellH = Math.round(tilePixels * aspect);
-  const groutPx = Math.max(1, Math.round((settings.groutWidthMm / settings.widthMm) * tilePixels));
-  const drawW = cellW - groutPx, drawH = cellH - groutPx;
-  const isBrick = settings.layout === 'brick';
-  const pW = isBrick ? cellW * 2 : cellW;
-  const pH = isBrick ? cellH * 2 : cellH;
-  const canvas = document.createElement('canvas');
-  canvas.width = pW; canvas.height = pH;
-  const ctx = canvas.getContext('2d')!;
-  ctx.fillStyle = settings.groutColor;
-  ctx.fillRect(0, 0, pW, pH);
-  if (isBrick) {
-    ctx.drawImage(tileImg, 0, 0, drawW, drawH);
-    ctx.drawImage(tileImg, cellW, 0, drawW, drawH);
-    const half = Math.round(cellW / 2);
-    ctx.drawImage(tileImg, half, cellH, drawW, drawH);
-    ctx.drawImage(tileImg, half - pW, cellH, drawW, drawH);
-    ctx.drawImage(tileImg, half + pW, cellH, drawW, drawH);
-  } else {
-    ctx.drawImage(tileImg, 0, 0, drawW, drawH);
-  }
-  return { data: ctx.getImageData(0,0,pW,pH).data, width: pW, height: pH, groutRGB: parseHexColor(settings.groutColor), cellW, cellH, drawW, drawH };
-}
+const AO_RADIUS = 14;
 
 // ── Surface colors for overlay ──────────────────────────────────────────────
 
@@ -79,6 +41,11 @@ export default function Room2DViewer({ room, onBack }: Props) {
   // Runtime data refs (avoid re-renders for large pixel data)
   const roomImgRef   = useRef<HTMLImageElement | null>(null);
   const maskDataRef  = useRef<Map<string, ImageData>>(new Map());
+  /** Per-surface AO (corner darkening) precomputed from each mask. */
+  const aoMapsRef = useRef<Map<string, Uint8Array>>(new Map());
+  /** Depth map at native room resolution — uint8 single channel in alpha pos.
+   *  255 = closest to camera; 0 = furthest. Used for tile size scaling. */
+  const depthDataRef = useRef<Uint8Array | null>(null);
   const tileImgsRef      = useRef<Map<string, HTMLImageElement>>(new Map());
   const appliedRef       = useRef<Map<string, string>>(new Map());
   const roughnessRef     = useRef<Map<string, number>>(new Map());  // surface → roughness
@@ -89,7 +56,9 @@ export default function Room2DViewer({ room, onBack }: Props) {
   useEffect(() => {
     setLoading(true);
     maskDataRef.current.clear();
+    aoMapsRef.current.clear();
     appliedRef.current.clear();
+    depthDataRef.current = null;
     setSelectedSurface(null);
     setSelectedMaterial(null);
 
@@ -103,8 +72,31 @@ export default function Room2DViewer({ room, onBack }: Props) {
         c.width = img.naturalWidth; c.height = img.naturalHeight;
         const ctx = c.getContext('2d')!;
         ctx.drawImage(maskImg, 0, 0, img.naturalWidth, img.naturalHeight);
-        maskDataRef.current.set(s.name, ctx.getImageData(0, 0, img.naturalWidth, img.naturalHeight));
+        const imgData = ctx.getImageData(0, 0, img.naturalWidth, img.naturalHeight);
+        maskDataRef.current.set(s.name, imgData);
+        aoMapsRef.current.set(
+          s.name,
+          computeAOMap(imgData.data, img.naturalWidth, img.naturalHeight, AO_RADIUS),
+        );
       }));
+
+      // Optional depth map for depth-aware tile scaling.
+      if (room.depth_url) {
+        try {
+          const depthImg = await loadImage(room.depth_url);
+          const dc = document.createElement('canvas');
+          dc.width = img.naturalWidth; dc.height = img.naturalHeight;
+          const dctx = dc.getContext('2d')!;
+          dctx.drawImage(depthImg, 0, 0, img.naturalWidth, img.naturalHeight);
+          const rgba = dctx.getImageData(0, 0, img.naturalWidth, img.naturalHeight).data;
+          // Extract single channel (depth is greyscale, R==G==B)
+          const single = new Uint8Array(img.naturalWidth * img.naturalHeight);
+          for (let i = 0, j = 0; i < rgba.length; i += 4, j++) single[j] = rgba[i];
+          depthDataRef.current = single;
+        } catch {
+          depthDataRef.current = null;
+        }
+      }
 
       setLoading(false);
       bump();
@@ -137,7 +129,16 @@ export default function Room2DViewer({ room, onBack }: Props) {
 
       if (tileImg && matId) {
         const roughness = roughnessRef.current.get(surface.name) ?? 0.5;
-        applyTile(basePixels.data, maskData.data, tileImg, tileSettings, W, H, roughness);
+        applyTile(
+          basePixels.data,
+          maskData.data,
+          tileImg,
+          tileSettings,
+          W, H,
+          roughness,
+          depthDataRef.current,
+          aoMapsRef.current.get(surface.name) ?? null,
+        );
       } else {
         // Colored overlay
         const alpha = isSelected ? 0.45 : 0.22;
@@ -292,8 +293,10 @@ function applyTile(
   settings: TileSettings,
   W: number, H: number,
   roughness = 0.5,
+  depth: Uint8Array | null = null,
+  ao: Uint8Array | null = null,
 ) {
-  const pat = buildTilePattern(tileImg, settings);
+  const pat = buildTileAtlas(tileImg, settings);
   const { data: pd, width: pW, height: pH, groutRGB: [gR, gG, gB], cellW, cellH, drawW, drawH } = pat;
 
   // PBR parameter tables (same logic as PanoramaViewer.paintSurface)
@@ -329,6 +332,45 @@ function applyTile(
   const tileWPx = settings.widthMm * (W / 500);
   const tileHPx = settings.heightMm * (H / 350);
 
+  // Depth-aware tile scaling: tiles further from camera render smaller.
+  // We accumulate UV along each row (for u) and column (for v) so that the
+  // per-pixel UV step is 1 / (basePx * depthScale). This gives continuous
+  // tile boundaries within each row/column. Works well for room interiors
+  // where depth varies primarily along one axis per surface.
+  //
+  // Scale function: depth=1 (closest) → 1.6× larger tiles; depth=0 (furthest)
+  // → 0.35× smaller. The mid-depth pixel keeps approximately the original
+  // pixel rate so existing tunings remain valid.
+  const depthMin = 0.35;
+  const depthMax = 1.6;
+  let uMap: Float32Array | null = null;
+  let vMap: Float32Array | null = null;
+  if (depth) {
+    uMap = new Float32Array(W * H);
+    vMap = new Float32Array(W * H);
+    for (let y = 0; y < H; y++) {
+      let u = 0;
+      const rowBase = y * W;
+      for (let x = 0; x < W; x++) {
+        const idx = rowBase + x;
+        const d = depth[idx] / 255;
+        const dScale = depthMin + (depthMax - depthMin) * d;
+        u += 1 / (tileWPx * dScale);
+        uMap[idx] = u;
+      }
+    }
+    for (let x = 0; x < W; x++) {
+      let v = 0;
+      for (let y = 0; y < H; y++) {
+        const idx = y * W + x;
+        const d = depth[idx] / 255;
+        const dScale = depthMin + (depthMax - depthMin) * d;
+        v += 1 / (tileHPx * dScale);
+        vMap[idx] = v;
+      }
+    }
+  }
+
   for (let y = 0; y < H; y++) {
     for (let x = 0; x < W; x++) {
       const i = (y * W + x) * 4;
@@ -337,8 +379,11 @@ function applyTile(
       const oR = pixels[i], oG = pixels[i+1], oB = pixels[i+2];
       const oL = 0.2126 * oR + 0.7152 * oG + 0.0722 * oB;
 
-      const uFull = ((x / tileWPx) % 1 + 1) % 1;
-      const vFull = ((y / tileHPx) % 1 + 1) % 1;
+      const pidx = y * W + x;
+      const uRaw = uMap ? uMap[pidx] : x / tileWPx;
+      const vRaw = vMap ? vMap[pidx] : y / tileHPx;
+      const uFull = ((uRaw % 1) + 1) % 1;
+      const vFull = ((vRaw % 1) + 1) % 1;
       const srcX = Math.min(Math.floor(uFull * pW), pW - 1);
       const srcY = Math.min(Math.floor(vFull * pH), pH - 1);
       const si = (srcY * pW + srcX) * 4;
@@ -361,9 +406,10 @@ function applyTile(
         }
       }
 
-      // Micro-variation
-      const tidX = Math.floor(x / tileWPx + 10000);
-      const tidY = Math.floor(y / tileHPx + 10000);
+      // Micro-variation — keyed off the UV tile cell so each tile gets a
+      // stable random shade regardless of depth scaling.
+      const tidX = Math.floor(uRaw + 10000);
+      const tidY = Math.floor(vRaw + 10000);
       const hv = Math.sin(tidX * 127.1 + tidY * 311.7) * 43758.5453;
       const micro = 1.0 - microAmp / 2 + microAmp * (hv - Math.floor(hv));
 
@@ -373,7 +419,14 @@ function applyTile(
       const spec = specMax > 0 && oL > meanL * specTF && sat < 50
         ? Math.min(specMax, (oL - meanL * specTF) / (meanL * 0.7) * specMax) : 0;
 
-      const mul = shade * micro * bevel * groutMul;
+      // Corner AO: darken tile pixels near surface boundaries (the "contact
+      // shadow" you see where floor meets wall, etc.). Skip for glossy
+      // tiles where it reads as dirt instead of shadow.
+      const aoF = ao && roughness > 0.2
+        ? aoFactor(ao, pidx, AO_RADIUS, roughness > 0.65 ? 0.55 : 0.70)
+        : 1.0;
+
+      const mul = shade * micro * bevel * groutMul * aoF;
       const baseR = tR * mul * (1 - cast + cast * castR);
       const baseG = tG * mul * (1 - cast + cast * castG);
       const baseB = tB * mul * (1 - cast + cast * castB);

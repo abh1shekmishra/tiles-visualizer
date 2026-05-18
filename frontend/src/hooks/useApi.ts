@@ -42,6 +42,9 @@ export interface Room2DOption {
   image_url: string;
   thumbnail_url: string;
   surfaces: PreSurface[];
+  /** Optional depth map (uint8 PNG, 255=closest). Enables depth-aware
+   *  tile scaling so distant tiles render smaller. */
+  depth_url?: string;
 }
 
 export async function getPanoramas(): Promise<PanoramaOption[]> {

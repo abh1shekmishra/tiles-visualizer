@@ -1,19 +1,24 @@
 """
-Room layout detection service.
+Room layout detection service — powered by LGT-Net (CVPR'22).
 
-Uses HorizonNet (sunset1995/HorizonNet, CVPR'19) to predict room corners from
-a 360° equirectangular panorama, then rasterizes per-surface masks by
-ray-casting against the recovered cuboid.
+Replaces the previous HorizonNet pipeline. LGT-Net's MatterportLayout-trained
+SWG-Transformer model predicts horizon-depth + room-height-ratio from a
+1024×512 equirectangular panorama. We then post-process the per-column depth
+into a Manhattan-aligned floor polygon, ray-cast per-surface masks against
+that prism, and (optionally) intersect with Mask2Former semantics to carve
+out furniture.
 
-Convention used throughout (matches the frontend PanoramaViewer):
-    theta = (px / W) * 2π        # 0 at left edge, increases rightward
-    phi   = (py / H) * π         # 0 at top (up), π at bottom (down)
-    ray   = (sin(phi)*sin(theta),  cos(phi),  sin(phi)*cos(theta))
+World convention (matches the frontend PanoramaViewer):
+    theta = (px / W) * 2π          # 0 at left edge, increasing rightward
+    phi   = (py / H) * π           # 0 at top, π at bottom
+    ray   = (sin(phi)·sin(theta), cos(phi), sin(phi)·cos(theta))
     world = (x = east, y = up, z = forward / toward seam)
 
-Camera is at the origin with a prior height of 1.6 m above the floor.  The
-HorizonNet scale is recovered from this prior plus the ratio of
-ceiling/floor angles.
+LGT-Net's internal convention differs from ours (lon = (u-0.5)·2π so u=0.5
+is forward, not u=0), so we rotate its xyz output by 180° around the y-axis
+when handing the polygon to the renderer.
+
+Camera height prior: 1.6 m above the floor.
 """
 
 from __future__ import annotations
@@ -27,77 +32,100 @@ from typing import Dict, Optional
 import numpy as np
 from PIL import Image
 
-# --- Make vendored HorizonNet importable ----------------------------------
+# --- Make vendored LGT-Net importable -------------------------------------
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 _BACKEND_DIR = os.path.abspath(os.path.join(_THIS_DIR, "..", ".."))
-_VENDOR_DIR = os.path.join(_BACKEND_DIR, "vendor", "horizon_net")
-if _VENDOR_DIR not in sys.path:
-    sys.path.insert(0, _VENDOR_DIR)
+_LGT_DIR = os.path.join(_BACKEND_DIR, "vendor", "lgt_net")
+if _LGT_DIR not in sys.path:
+    sys.path.insert(0, _LGT_DIR)
 
-DEFAULT_CKPT = os.path.join(_BACKEND_DIR, "ckpt", "resnet50_rnn__st3d.pth")
+DEFAULT_CKPT = os.path.join(_BACKEND_DIR, "ckpt", "lgt_net_mp3d.pkl")
 
-# Lazy-imported because torch is heavy ------------------------------------
+# Lazy-loaded -------------------------------------------------------------
 
 _torch = None
-_hn_model_cls = None
-_hn_utils = None
-_hn_inference_fn = None
+_LGT_Net = None
+_post_process = None
+_depth2xyz = None
+_panoEdgeDetection = None
+_rotatePanorama = None
+
 _loaded_model = None
 _loaded_ckpt_path: Optional[str] = None
-
-
-_hn_pano_edge = None
-_hn_rotate_pano = None
+_device = None
 
 
 def _lazy_import():
-    global _torch, _hn_model_cls, _hn_utils, _hn_inference_fn
-    global _hn_pano_edge, _hn_rotate_pano
-    if _torch is None:
-        import torch  # type: ignore
-        from model import HorizonNet  # type: ignore
-        from misc import utils as hn_utils  # type: ignore
-        from inference import inference as hn_inference  # type: ignore
-        from misc.pano_lsd_align import panoEdgeDetection, rotatePanorama  # type: ignore
+    global _torch, _LGT_Net, _post_process, _depth2xyz
+    global _panoEdgeDetection, _rotatePanorama, _device
+    if _torch is not None:
+        return
+    import torch  # type: ignore
+    from models.lgt_net import LGT_Net  # type: ignore
+    from postprocessing.post_process import post_process  # type: ignore
+    from utils.conversion import depth2xyz  # type: ignore
+    from preprocessing.pano_lsd_align import panoEdgeDetection, rotatePanorama  # type: ignore
 
-        _torch = torch
-        _hn_model_cls = HorizonNet
-        _hn_utils = hn_utils
-        _hn_inference_fn = hn_inference
-        _hn_pano_edge = panoEdgeDetection
-        _hn_rotate_pano = rotatePanorama
+    _torch = torch
+    _LGT_Net = LGT_Net
+    _post_process = post_process
+    _depth2xyz = depth2xyz
+    _panoEdgeDetection = panoEdgeDetection
+    _rotatePanorama = rotatePanorama
+    _device = "cuda" if torch.cuda.is_available() else "cpu"
 
+
+# --- VP alignment ---------------------------------------------------------
 
 def align_panorama(pano_rgb: np.ndarray, q_error: float = 0.7, refine_iter: int = 3) -> np.ndarray:
-    """VP-align an equirectangular panorama (HN preprocess).
-
-    Input/output: uint8 RGB, any resolution.  HN's pano_lsd_align internally
-    works on 1024x512, so we downsample, detect vanishing points, rotate the
-    original-resolution image using the recovered VP, and return it.
+    """VP-align an equirectangular panorama. Uses LGT-Net's vendored copy of
+    the LayoutNet preprocessing pipeline. In/out: uint8 RGB at any resolution.
     """
     _lazy_import()
-    h, w = pano_rgb.shape[:2]
     small = np.array(
         Image.fromarray(pano_rgb).resize((1024, 512), Image.BICUBIC)
     )[..., :3]
-    _, vp, _, _, _, _, _ = _hn_pano_edge(
+    _, vp, _, _, _, _, _ = _panoEdgeDetection(
         small, qError=q_error, refineIter=refine_iter
     )
-    aligned = _hn_rotate_pano(pano_rgb.astype(np.float32) / 255.0, vp[2::-1])
+    aligned = _rotatePanorama(pano_rgb.astype(np.float32) / 255.0, vp[2::-1])
     return np.clip(aligned * 255.0, 0, 255).astype(np.uint8)
+
+
+# --- Model load -----------------------------------------------------------
+
+# MatterportLayout config (from vendor/lgt_net/src/config/mp3d.yaml)
+_MP3D_MODEL_ARGS = dict(
+    backbone="resnet50",
+    decoder_name="SWG_Transformer",
+    win_size=16,
+    rpe="lr_parameter_mirror",
+    dropout=0.0,
+    depth=8,
+    output_name="LGT",
+)
 
 
 def _get_model(ckpt_path: str):
     global _loaded_model, _loaded_ckpt_path
     _lazy_import()
-    if _loaded_model is None or _loaded_ckpt_path != ckpt_path:
-        device = _torch.device("cpu")
-        net = _hn_utils.load_trained_model(_hn_model_cls, ckpt_path).to(device)
-        net.eval()
-        _loaded_model = net
-        _loaded_ckpt_path = ckpt_path
-    return _loaded_model
+    if _loaded_model is not None and _loaded_ckpt_path == ckpt_path:
+        return _loaded_model
+
+    net = _LGT_Net(ckpt_dir=None, **_MP3D_MODEL_ARGS)
+    ckpt = _torch.load(ckpt_path, map_location=_device, weights_only=False)
+    state = ckpt["net"] if isinstance(ckpt, dict) and "net" in ckpt else ckpt
+    missing, unexpected = net.load_state_dict(state, strict=False)
+    if missing:
+        print(f"[layout] LGT-Net missing keys: {len(missing)} (first: {missing[:3]})")
+    if unexpected:
+        print(f"[layout] LGT-Net unexpected keys: {len(unexpected)} (first: {unexpected[:3]})")
+    net.to(_device).eval()
+
+    _loaded_model = net
+    _loaded_ckpt_path = ckpt_path
+    return net
 
 
 # --- Result type ----------------------------------------------------------
@@ -108,91 +136,62 @@ class LayoutResult:
     depth_m: float
     height_m: float
     rotation_rad: float
-    floor_polygon_m: list     # [[x, z], ...] in meters, frontend convention
+    floor_polygon_m: list      # [[x, z], ...] in meters, frontend convention
     camera_height_m: float
     num_walls: int
 
 
-# --- Step 1: HorizonNet inference ----------------------------------------
+# --- LGT-Net inference ---------------------------------------------------
 
-def detect_corners(
+def detect_layout(
     panorama_path: str,
     ckpt_path: str = DEFAULT_CKPT,
-    force_cuboid: bool = True,
+    camera_height_m: float = 1.6,
+    post_processing: str = "manhattan",
 ):
+    """Run LGT-Net on a panorama. Returns (floor_polygon_m, room_height_m,
+    raw_depth, raw_ratio) where:
+      - floor_polygon_m is an (N, 2) array of (x, z) floor corners in meters,
+        in the frontend's world convention.
+      - room_height_m is total room height in meters (floor→ceiling).
+    """
     _lazy_import()
+
     img = Image.open(panorama_path).convert("RGB")
     if img.size != (1024, 512):
         img = img.resize((1024, 512), Image.BICUBIC)
-    arr = np.array(img).transpose(2, 0, 1)
-    x = _torch.FloatTensor(np.ascontiguousarray(arr[None] / 255.0))
+    arr = np.array(img).astype(np.float32) / 255.0  # (H, W, 3)
+    x = _torch.from_numpy(arr.transpose(2, 0, 1)[None]).to(_device)
 
     net = _get_model(ckpt_path)
-    device = _torch.device("cpu")
     with _torch.no_grad():
-        cor_id, z0, z1, _ = _hn_inference_fn(
-            net=net,
-            x=x,
-            device=device,
-            flip=False,
-            rotate=[],
-            visualize=False,
-            force_cuboid=force_cuboid,
-        )
-    return np.asarray(cor_id, dtype=np.float64), float(z0), float(z1)
+        dt = net(x)
+
+    depth = dt["depth"].cpu().numpy()           # (1, 256)
+    ratio = float(dt["ratio"].cpu().numpy()[0, 0])
+
+    # Post-process per-column depth → Manhattan-aligned floor corners.
+    # Output: (1, N, 3) with y == plan_y == 1 (LGT's normalised floor depth).
+    processed_xyz = _post_process(np.abs(depth), type_name=post_processing)
+    lgt_xz = processed_xyz[0][:, ::2]           # (N, 2) — x, z at floor
+
+    # Convert LGT's azimuth convention (u=0.5 forward) to ours (u=0 forward):
+    # rotate 180° around y-axis → (x, z) → (-x, -z).
+    floor_polygon_norm = -lgt_xz                 # (N, 2)
+
+    # LGT's plan_y=1 is unit-floor distance; scale to meters by camera height.
+    floor_polygon_m = floor_polygon_norm * camera_height_m
+
+    # ratio = ceil_height_above_camera / camera_height
+    room_height_m = camera_height_m * (1.0 + ratio)
+
+    return floor_polygon_m, float(room_height_m), depth[0].tolist(), ratio
 
 
-# --- Step 2: corners -> 3D layout ----------------------------------------
-
-def cor_id_to_layout(
-    cor_id: np.ndarray,
-    camera_height_m: float = 1.6,
-):
-    """
-    Convert cor_id (rows alternate ceiling/floor) into a floor polygon
-    in (x, z) meters and absolute room height.
-
-    Rays are computed in the frontend's convention so that the polygon
-    can be used both for mask rendering here and for UV mapping in JS.
-    """
-    u_n = cor_id[:, 0]
-    v_n = cor_id[:, 1]
-    theta = u_n * 2.0 * np.pi
-    phi = v_n * np.pi
-    sin_phi = np.sin(phi)
-
-    dx = sin_phi * np.sin(theta)
-    dy = np.cos(phi)
-    dz = sin_phi * np.cos(theta)
-
-    ceil_idx = np.arange(0, len(cor_id), 2)
-    floor_idx = np.arange(1, len(cor_id), 2)
-
-    # Intersect each floor-corner ray with plane y = -camera_height_m.
-    dy_f = dy[floor_idx]
-    if np.any(dy_f >= -1e-6):
-        raise ValueError("Floor corner rays don't point downward – check cor_id.")
-    t_f = -camera_height_m / dy_f
-    x_f = t_f * dx[floor_idx]
-    z_f = t_f * dz[floor_idx]
-    floor_polygon = np.stack([x_f, z_f], axis=-1)          # (N, 2)
-
-    # Recover ceiling height from the matching ceiling-ray at the same (u).
-    horiz_dist = np.sqrt(x_f ** 2 + z_f ** 2)
-    phi_c = phi[ceil_idx]
-    # Ceiling ray makes elevation angle (π/2 - phi_c) above horizon.
-    # ceiling height above camera = horiz_dist * tan(π/2 - phi_c)
-    cot_phi_c = np.cos(phi_c) / (np.sin(phi_c) + 1e-9)
-    ceil_above_cam = float(np.mean(horiz_dist * cot_phi_c))
-    room_height = camera_height_m + max(0.1, ceil_above_cam)
-
-    return floor_polygon, room_height
-
+# --- Geometry helpers (unchanged from the HorizonNet pipeline) ------------
 
 def _bbox_metrics(floor_polygon: np.ndarray):
-    """Return (width, depth, rotation) for the tightest oriented bounding box
-    aligned with one of the polygon's edges – the conventional measure of a
-    rectangular room."""
+    """Tightest oriented bounding box for a floor polygon (width, depth, rotation)."""
     N = len(floor_polygon)
     best = None
     for i in range(N):
@@ -211,8 +210,6 @@ def _bbox_metrics(floor_polygon: np.ndarray):
     _, w, d, theta = best
     return w, d, theta
 
-
-# --- Step 3: polygon -> per-surface masks --------------------------------
 
 def _point_in_poly(xs: np.ndarray, ys: np.ndarray, poly: np.ndarray) -> np.ndarray:
     N = len(poly)
@@ -235,7 +232,7 @@ def render_masks(
     camera_height_m: float = 1.6,
     out_size=(4096, 2048),
 ) -> Dict[str, np.ndarray]:
-    """Ray-cast an equirectangular map against the prism room.  Returns
+    """Ray-cast an equirectangular map against the prism room. Returns
     uint8 masks for floor, ceiling, wall_0, ..., wall_{N-1}."""
     W, H = out_size
     poly = np.asarray(floor_polygon, dtype=np.float64)
@@ -246,21 +243,20 @@ def render_masks(
 
     px = np.arange(W)
     py = np.arange(H)
-    theta = ((px + 0.5) / W) * 2.0 * np.pi                 # (W,)
-    phi = ((py + 0.5) / H) * np.pi                          # (H,)
-    sin_phi = np.sin(phi)[:, None]                          # (H, 1)
-    cos_phi = np.cos(phi)[:, None]                          # (H, 1)
-    sin_t = np.sin(theta)[None, :]                          # (1, W)
-    cos_t = np.cos(theta)[None, :]                          # (1, W)
+    theta = ((px + 0.5) / W) * 2.0 * np.pi
+    phi = ((py + 0.5) / H) * np.pi
+    sin_phi = np.sin(phi)[:, None]
+    cos_phi = np.cos(phi)[:, None]
+    sin_t = np.sin(theta)[None, :]
+    cos_t = np.cos(theta)[None, :]
 
-    dx = sin_phi * sin_t                                    # (H, W)
-    dy = np.broadcast_to(cos_phi, (H, W))                   # (H, W)
-    dz = sin_phi * cos_t                                    # (H, W)
+    dx = sin_phi * sin_t
+    dy = np.broadcast_to(cos_phi, (H, W))
+    dz = sin_phi * cos_t
 
     t_best = np.full((H, W), np.inf, dtype=np.float64)
     label = np.zeros((H, W), dtype=np.int32)
 
-    # --- floor plane (y = floor_y, dy < 0) ---
     with np.errstate(divide="ignore", invalid="ignore"):
         t_floor = floor_y / dy
     hx = t_floor * dx
@@ -270,7 +266,6 @@ def render_masks(
     t_best = np.where(upd, t_floor, t_best)
     label = np.where(upd, 1, label)
 
-    # --- ceiling plane (y = ceil_y, dy > 0) ---
     with np.errstate(divide="ignore", invalid="ignore"):
         t_ceil = ceil_y / dy
     hx = t_ceil * dx
@@ -280,19 +275,16 @@ def render_masks(
     t_best = np.where(upd, t_ceil, t_best)
     label = np.where(upd, 2, label)
 
-    # --- walls: vertical planes through polygon edges ---
     for i in range(N):
         P1 = poly[i]
         P2 = poly[(i + 1) % N]
-        ex = P2[0] - P1[0]       # edge X
-        ez = P2[1] - P1[1]       # edge Z
-        # Ray.xz hits line P1->P2 when  t*dx - s*ex = P1.x ,  t*dz - s*ez = P1.z.
-        # det = dx*(-ez) - (-ex)*dz = ex*dz - ez*dx
+        ex = P2[0] - P1[0]
+        ez = P2[1] - P1[1]
         det = ex * dz - ez * dx
         with np.errstate(divide="ignore", invalid="ignore"):
             safe = np.where(np.abs(det) < 1e-12, 1e-12, det)
-            t_w = (ex * P1[1] - ez * P1[0]) / safe          # (H, W)
-            s_w = (dx * P1[1] - dz * P1[0]) / safe          # (H, W)
+            t_w = (ex * P1[1] - ez * P1[0]) / safe
+            s_w = (dx * P1[1] - dz * P1[0]) / safe
         hit_y = t_w * dy
         valid = (
             (t_w > 1e-6)
@@ -317,28 +309,9 @@ def _apply_semantic_refinement(
     masks: Dict[str, np.ndarray],
     semantic_ids: np.ndarray,
 ) -> Dict[str, np.ndarray]:
-    """Intersect each geometry mask with ADE20K's per-class mask so occluders
-    (sofas, chairs, beds, curtains, windows, doors, AC units, plants,
-    paintings, mirrors, railings, TVs, …) are carved out of the paintable
-    region.
-
-    Two-step logic per surface:
-
-        1. ``keep``      =  HN geometry mask  ∧  (pixel is that ADE class)
-                            — e.g. floor ∧ floor_class
-        2. ``kill``      =  HN geometry mask  ∧  DILATED occluder silhouette
-                            — catches SegFormer's ±few-pixel boundary
-                            uncertainty, so no tile leaks onto the bed, chair
-                            or sofa footprint.
-        3. ``refined``   =  (keep ∨ HN∧wallish)  \\  kill
-
-    ``wallish`` means we *also* keep pixels where the semantic class belongs
-    to the same architectural family (wall/floor/ceiling) — this recovers
-    floor patches the network was uncertain about (e.g. deep shadow) that
-    would otherwise be dropped.
-
-    Masks that shrink to <1 % of their original area fall back to the
-    unrefined geometry mask.
+    """Intersect each geometry mask with Mask2Former semantics to carve out
+    occluders (furniture, windows, etc.). Identical logic to the previous
+    HorizonNet pipeline — see git history for explanation.
     """
     from app.services import semantic_service as sem
 
@@ -371,12 +344,7 @@ def _apply_semantic_refinement(
             out[name] = mask
             continue
 
-        # Positive: geometry AND (semantic says this IS the surface).
-        # Fallback: geometry AND (NOT an occluder AND NOT another
-        # architectural class) — recovers pixels the network mis-labelled as
-        # "unknown material" but which are clearly within the HN plane.
         refined = geom_bool & (allow | (~occluder & ~other_arch))
-        # Always kill any dilated-occluder pixel.
         refined &= ~occluder
 
         geom_area = int(geom_bool.sum())
@@ -396,10 +364,10 @@ def detect_and_render(
     ckpt_path: str = DEFAULT_CKPT,
     camera_height_m: float = 1.6,
     out_size=(4096, 2048),
-    force_cuboid: bool = True,
+    force_cuboid: bool = True,          # ignored — kept for back-compat
     align: bool = True,
     semantic_refine: bool = True,
-    progress_fn=None,           # optional callable(step: str, pct: int)
+    progress_fn=None,
 ) -> LayoutResult:
     def _prog(step: str, pct: int = 0):
         if progress_fn:
@@ -413,9 +381,10 @@ def detect_and_render(
         aligned = align_panorama(src)
         Image.fromarray(aligned).save(panorama_path, quality=92)
 
-    _prog("Running HorizonNet room-layout detection…", 20)
-    cor_id, z0, z1 = detect_corners(panorama_path, ckpt_path, force_cuboid)
-    floor_polygon, room_height = cor_id_to_layout(cor_id, camera_height_m)
+    _prog("Running LGT-Net room-layout detection…", 20)
+    floor_polygon, room_height, depth_list, ratio = detect_layout(
+        panorama_path, ckpt_path, camera_height_m
+    )
     width_m, depth_m, rotation = _bbox_metrics(floor_polygon)
 
     _prog("Ray-casting floor / ceiling / wall masks…", 45)
@@ -434,7 +403,7 @@ def detect_and_render(
                 pano_rgb, semantic_ids, os.path.join(out_dir, "debug_semantic.jpg")
             )
             masks = _apply_semantic_refinement(masks, semantic_ids)
-        except Exception as exc:  # pragma: no cover — optional path
+        except Exception as exc:
             print(f"[layout] semantic refinement skipped: {exc}")
 
     _prog("Saving masks to disk…", 90)
@@ -468,7 +437,7 @@ def detect_and_render(
 
     layout_data = {
         **asdict(result),
-        "horizonnet": {"z0": z0, "z1": z1, "cor_id": cor_id.tolist()},
+        "lgt_net": {"depth": depth_list, "ratio": ratio},
     }
     with open(os.path.join(out_dir, "layout.json"), "w") as f:
         json.dump(layout_data, f, indent=2)

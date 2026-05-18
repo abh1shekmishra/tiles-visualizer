@@ -15,7 +15,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "backend"))
 
 PANO_DIR = os.path.join(HERE, "assets", "panorama")
-CKPT = os.path.join(HERE, "backend", "ckpt", "resnet50_rnn__st3d.pth")
+CKPT = os.path.join(HERE, "backend", "ckpt", "lgt_net_mp3d.pkl")
 
 # New diverse panorama set
 SAMPLES = [
@@ -80,7 +80,7 @@ def main():
                     continue
 
         elapsed = time.perf_counter() - t0
-        print(f"  done in {elapsed:.0f}s  →  {cache_dir_name}/")
+        print(f"  done in {elapsed:.0f}s  ->  {cache_dir_name}/")
 
     print("\nAll panoramas processed.")
 
