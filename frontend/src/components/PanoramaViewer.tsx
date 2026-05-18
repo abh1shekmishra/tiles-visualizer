@@ -545,7 +545,13 @@ function usePanoComposite(
 // ---------------------------------------------------------------------------
 // Three.js panorama sphere
 // ---------------------------------------------------------------------------
-function PanoSphere({ texture }: { texture: THREE.CanvasTexture | null }) {
+function PanoSphere({
+  texture,
+  onSphereClick,
+}: {
+  texture: THREE.CanvasTexture | null;
+  onSphereClick?: (px: number, py: number, isNeg: boolean) => void;
+}) {
   const materialRef = useRef<THREE.MeshBasicMaterial>(null);
 
   useEffect(() => {
@@ -555,9 +561,54 @@ function PanoSphere({ texture }: { texture: THREE.CanvasTexture | null }) {
   }, [texture]);
 
   return (
-    <mesh scale={[-1, 1, 1]}>
+    <mesh
+      scale={[-1, 1, 1]}
+      onClick={(e) => {
+        if (!onSphereClick || !e.uv) return;
+        e.stopPropagation();
+        // UV.x = longitude fraction; sphere is mirrored on X so we flip it.
+        // UV.y = latitude fraction from bottom to top in three.js sphere geometry,
+        // but the equirect image has y going top-to-bottom — invert.
+        const u = 1 - e.uv.x;
+        const v = 1 - e.uv.y;
+        const px = Math.max(0, Math.min(COMP_W - 1, Math.floor(u * COMP_W)));
+        const py = Math.max(0, Math.min(COMP_H - 1, Math.floor(v * COMP_H)));
+        const ev = (e as unknown as { nativeEvent?: MouseEvent }).nativeEvent;
+        const isNeg = !!(ev && (ev.shiftKey || ev.button === 2 || ev.ctrlKey));
+        onSphereClick(px, py, isNeg);
+      }}
+      onContextMenu={(e) => {
+        if (!onSphereClick || !e.uv) return;
+        e.stopPropagation();
+        (e as unknown as { nativeEvent?: { preventDefault: () => void } })
+          .nativeEvent?.preventDefault?.();
+        const u = 1 - e.uv.x;
+        const v = 1 - e.uv.y;
+        const px = Math.max(0, Math.min(COMP_W - 1, Math.floor(u * COMP_W)));
+        const py = Math.max(0, Math.min(COMP_H - 1, Math.floor(v * COMP_H)));
+        onSphereClick(px, py, true);
+      }}
+    >
       <sphereGeometry args={[50, 64, 32]} />
       <meshBasicMaterial ref={materialRef} side={THREE.BackSide} depthWrite={false} />
+    </mesh>
+  );
+}
+
+
+// World-space marker dot for a click at panorama pixel (px, py).
+// Placed just inside the sphere so the camera (at origin) sees it.
+function ClickMarker({ px, py, color }: { px: number; py: number; color: string }) {
+  const theta = ((px + 0.5) / COMP_W) * 2 * Math.PI;
+  const phi = ((py + 0.5) / COMP_H) * Math.PI;
+  const R = 47;
+  const x = -R * Math.sin(phi) * Math.sin(theta);     // negate to match scale=[-1,1,1]
+  const y = R * Math.cos(phi);
+  const z = R * Math.sin(phi) * Math.cos(theta);
+  return (
+    <mesh position={[x, y, z]} renderOrder={999}>
+      <sphereGeometry args={[1.4, 16, 12]} />
+      <meshBasicMaterial color={color} depthTest={false} transparent opacity={0.95} />
     </mesh>
   );
 }
@@ -575,6 +626,12 @@ export interface PanoramaViewerProps {
   onCompositeCanvas?: (canvas: HTMLCanvasElement) => void;
 }
 
+function extractPanoramaId(panoramaUrl: string): string | null {
+  // Expected: /static/pano_bathroom/room_panorama.jpg → "pano_bathroom"
+  const m = panoramaUrl.match(/\/static\/(pano_[^/]+)\//);
+  return m ? m[1] : null;
+}
+
 export default function PanoramaViewer({
   panoramaUrl,
   surfaces,
@@ -584,14 +641,87 @@ export default function PanoramaViewer({
   layout = null,
   onCompositeCanvas,
 }: PanoramaViewerProps) {
+  // Interactive SAM2 click-refinement.
+  const [refineMode, setRefineMode] = useState(false);
+  const [posClicks, setPosClicks] = useState<[number, number][]>([]);
+  const [negClicks, setNegClicks] = useState<[number, number][]>([]);
+  const [refining, setRefining] = useState(false);
+  // Per-surface mask URL override (cache-busted after a refine).
+  const [maskOverrides, setMaskOverrides] = useState<Map<string, string>>(new Map());
+
+  const panoramaId = extractPanoramaId(panoramaUrl);
+
+  const effectiveSurfaces = surfaces.map(s => ({
+    ...s,
+    maskUrl: maskOverrides.get(s.name) ?? s.maskUrl,
+  }));
+
   const { texture, loading, compositeCanvas } = usePanoComposite(
-    panoramaUrl, surfaces, tileImages, tileSettings, layout,
+    panoramaUrl, effectiveSurfaces, tileImages, tileSettings, layout,
   );
 
-  // Expose composite canvas to parent for compare view
   useEffect(() => {
     if (compositeCanvas && onCompositeCanvas) onCompositeCanvas(compositeCanvas);
   }, [compositeCanvas, onCompositeCanvas]);
+
+  const handleSphereClick = useCallback(
+    (px: number, py: number, isNeg: boolean) => {
+      if (!refineMode || !selectedSurface) return;
+      if (isNeg) {
+        setNegClicks(prev => [...prev, [px, py]]);
+      } else {
+        setPosClicks(prev => [...prev, [px, py]]);
+      }
+    },
+    [refineMode, selectedSurface],
+  );
+
+  const applyRefinement = useCallback(async () => {
+    if (!selectedSurface || !panoramaId) return;
+    if (posClicks.length === 0 && negClicks.length === 0) return;
+    setRefining(true);
+    try {
+      const res = await fetch('/api/segments/refine', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          target_kind: 'panorama',
+          target_id: panoramaId,
+          surface_name: selectedSurface,
+          positive_points: posClicks,
+          negative_points: negClicks,
+          // Keep ViTMatte off for panoramas — the current renderer uses a
+          // binary > 128 threshold; alpha mattes don't add visible value
+          // here yet.
+          apply_matting: false,
+        }),
+      });
+      if (!res.ok) throw new Error(`refine failed: ${res.status}`);
+      const data = await res.json();
+      setMaskOverrides(prev => {
+        const next = new Map(prev);
+        next.set(selectedSurface, data.mask_url);
+        return next;
+      });
+      setPosClicks([]);
+      setNegClicks([]);
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setRefining(false);
+    }
+  }, [selectedSurface, panoramaId, posClicks, negClicks]);
+
+  const clearClicks = useCallback(() => {
+    setPosClicks([]);
+    setNegClicks([]);
+  }, []);
+
+  const toggleRefineMode = useCallback(() => {
+    setRefineMode(m => !m);
+    setPosClicks([]);
+    setNegClicks([]);
+  }, []);
 
   return (
     <div className="relative h-full w-full bg-zinc-950">
@@ -610,7 +740,13 @@ export default function PanoramaViewer({
         gl={{ antialias: true }}
         camera={{ position: [0.01, 0, 0.01], fov: 75, near: 0.1, far: 200 }}
       >
-        <PanoSphere texture={texture} />
+        <PanoSphere texture={texture} onSphereClick={handleSphereClick} />
+        {refineMode && posClicks.map(([px, py], i) => (
+          <ClickMarker key={`p${i}`} px={px} py={py} color="#22c55e" />
+        ))}
+        {refineMode && negClicks.map(([px, py], i) => (
+          <ClickMarker key={`n${i}`} px={px} py={py} color="#ef4444" />
+        ))}
         <OrbitControls
           enablePan={false}
           enableZoom={true}
@@ -625,8 +761,59 @@ export default function PanoramaViewer({
       </Canvas>
 
       <div className="pointer-events-none absolute bottom-3 right-3 text-[10px] text-white/30 bg-black/30 backdrop-blur-sm px-2.5 py-1 rounded-full">
-        Drag · Scroll to zoom
+        {refineMode ? 'Click: add · Shift/right-click: remove' : 'Drag · Scroll to zoom'}
       </div>
+
+      {/* Refine-mode floating control panel (visible only when a surface is selected) */}
+      {selectedSurface && panoramaId && (
+        <div className="absolute top-3 right-3 flex flex-col gap-1.5 z-20">
+          <button
+            onClick={toggleRefineMode}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border backdrop-blur-md transition-all ${
+              refineMode
+                ? 'border-blue-400 bg-blue-500/30 text-blue-100'
+                : 'border-zinc-600/60 bg-zinc-900/70 text-zinc-300 hover:border-zinc-500 hover:text-zinc-100'
+            }`}
+            disabled={refining}
+          >
+            {refineMode ? '✕ Exit refine' : '✎ Refine mask'}
+          </button>
+          {refineMode && (
+            <div className="bg-zinc-900/85 backdrop-blur-md border border-zinc-600/60 rounded-lg px-3 py-2.5 text-xs text-zinc-200 space-y-2 w-56">
+              <div className="text-[10px] text-zinc-400 leading-snug">
+                Refining&nbsp;
+                <span className="text-zinc-200">{selectedSurface}</span>
+                <br />
+                Click = add. Shift/right-click = remove.
+              </div>
+              <div className="flex gap-3 text-[11px]">
+                <span className="flex items-center gap-1">
+                  <span className="w-2 h-2 rounded-full bg-green-500" />{posClicks.length}
+                </span>
+                <span className="flex items-center gap-1">
+                  <span className="w-2 h-2 rounded-full bg-red-500" />{negClicks.length}
+                </span>
+              </div>
+              <div className="flex gap-1.5">
+                <button
+                  onClick={applyRefinement}
+                  disabled={refining || (posClicks.length === 0 && negClicks.length === 0)}
+                  className="flex-1 px-2.5 py-1.5 rounded-md text-[11px] font-medium bg-blue-500 hover:bg-blue-400 text-white disabled:bg-zinc-700 disabled:text-zinc-500 disabled:cursor-not-allowed"
+                >
+                  {refining ? 'Working…' : 'Apply'}
+                </button>
+                <button
+                  onClick={clearClicks}
+                  disabled={refining || (posClicks.length === 0 && negClicks.length === 0)}
+                  className="px-2.5 py-1.5 rounded-md text-[11px] bg-zinc-700 hover:bg-zinc-600 text-zinc-200 disabled:opacity-50"
+                >
+                  Clear
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

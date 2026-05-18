@@ -262,7 +262,8 @@ export default function Room2DViewer({ room, onBack }: Props) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          room_id: room.id,
+          target_kind: 'room2d',
+          target_id: room.id,
           surface_name: selectedSurface,
           positive_points: posClicks,
           negative_points: negClicks,

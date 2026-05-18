@@ -12,7 +12,8 @@ from fastapi.responses import StreamingResponse, JSONResponse
 from PIL import Image
 from pydantic import BaseModel, Field
 
-from app.config import ROOMS_DIR
+from typing import Literal
+from app.config import ROOMS_DIR, PANORAMA_DIR
 from app.models.schemas import SegmentRequest, SegmentResponse, LightmapRequest
 from app.services.sam_service import sam_service
 from app.services.lighting import extract_lightmap, extract_specular_map, extract_light_color
@@ -23,15 +24,20 @@ router = APIRouter()
 # ── Interactive click-refinement ────────────────────────────────────────────
 
 class RefineRequest(BaseModel):
-    room_id: str = Field(..., description="Room id, e.g. 'room_1'")
-    surface_name: str = Field(..., description="'floor' / 'wall' / 'ceiling'")
+    target_kind: Literal["room2d", "panorama"] = Field(
+        "room2d", description="'room2d' for flat photo rooms, 'panorama' for 360° equirect"
+    )
+    target_id: str = Field(
+        ..., description="Room id ('room_1') or panorama id ('pano_bathroom')"
+    )
+    surface_name: str = Field(..., description="'floor' / 'wall' / 'wall_0' / 'ceiling'")
     positive_points: list[list[float]] = Field(
         default_factory=list,
-        description="[[x, y], ...] image-pixel coords of pixels that ARE on this surface",
+        description="[[x, y], ...] image-pixel coords that ARE on this surface",
     )
     negative_points: list[list[float]] = Field(
         default_factory=list,
-        description="[[x, y], ...] image-pixel coords of pixels that ARE NOT on this surface",
+        description="[[x, y], ...] image-pixel coords that ARE NOT on this surface",
     )
     apply_matting: bool = True
 
@@ -42,25 +48,62 @@ class RefineResponse(BaseModel):
     height: int
 
 
+def _resolve_refine_paths(kind: str, target_id: str, surface_name: str):
+    """Return (image_path, mask_path, static_url_base) for the target."""
+    if kind == "room2d":
+        # Room images live as room_<n>.jpg, masks as room_<n>_mask_<surface>.png
+        img_candidates = list(ROOMS_DIR.glob(f"{target_id}.*"))
+        img_path = next((p for p in img_candidates if p.suffix.lower() in (".jpg", ".jpeg", ".png")), None)
+        if img_path is None:
+            raise HTTPException(404, f"Room image not found for {target_id}")
+        mask_path = ROOMS_DIR / f"{target_id}_mask_{surface_name}.png"
+        static_url = f"/static/rooms/{mask_path.name}"
+        return img_path, mask_path, static_url
+
+    # Panorama: image at assets/panorama/cache_<id>/room_panorama.jpg
+    cache_dir = PANORAMA_DIR / f"cache_{target_id}"
+    if not cache_dir.exists():
+        raise HTTPException(404, f"Panorama cache dir not found: {cache_dir.name}")
+    img_path = cache_dir / "room_panorama.jpg"
+    if not img_path.exists():
+        raise HTTPException(404, f"Panorama image not found in {cache_dir.name}")
+    mask_path = cache_dir / f"mask_{surface_name}.png"
+    static_url = f"/static/{target_id}/{mask_path.name}"
+    return img_path, mask_path, static_url
+
+
 @router.post("/refine", response_model=RefineResponse)
 async def refine_with_clicks(req: RefineRequest):
     """Interactively refine an existing surface mask with point clicks.
 
     The user clicks (+) on pixels that belong to the surface and (-) on
     pixels that don't; SAM2 produces a new mask using the existing mask's
-    bounding box as anchor. ViTMatte is then applied for a clean alpha
-    boundary. The on-disk mask is overwritten and a cache-busted URL is
-    returned for the frontend to reload.
+    bounding box as anchor. ViTMatte (when enabled) is then applied for a
+    clean alpha boundary. The on-disk mask is overwritten and a cache-busted
+    URL is returned for the frontend to reload.
+
+    Works for both 2D-room and panorama surfaces. For panoramas the mask
+    is a ray-cast geometric mask normally — refining it here lets the user
+    correct semantic-carving artifacts (e.g. furniture that wasn't carved
+    out cleanly).
     """
     if not (req.positive_points or req.negative_points):
         raise HTTPException(400, "Provide at least one positive or negative point")
 
-    image = _load_room_image(req.room_id)
+    img_path, mask_path, static_url = _resolve_refine_paths(
+        req.target_kind, req.target_id, req.surface_name
+    )
+
+    image_bgr = cv2.imread(str(img_path))
+    if image_bgr is None:
+        raise HTTPException(500, f"Failed to read image: {img_path}")
+    image = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
     H, W = image.shape[:2]
 
-    mask_path = ROOMS_DIR / f"{req.room_id}_mask_{req.surface_name}.png"
     if mask_path.exists():
         current = np.array(Image.open(mask_path).convert("L"))
+        if current.shape != (H, W):
+            current = cv2.resize(current, (W, H), interpolation=cv2.INTER_NEAREST)
         current_binary = current > 128
     else:
         current_binary = None
@@ -82,9 +125,8 @@ async def refine_with_clicks(req: RefineRequest):
 
     Image.fromarray(out_uint8, mode="L").save(mask_path, optimize=True)
 
-    # Cache-bust query so the frontend's <img> reloads.
     return RefineResponse(
-        mask_url=f"/static/rooms/{mask_path.name}?t={int(time.time())}",
+        mask_url=f"{static_url}?t={int(time.time())}",
         width=W,
         height=H,
     )
